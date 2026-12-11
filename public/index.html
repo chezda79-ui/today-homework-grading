@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>오늘숙제 — 공개 채점</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <h1>오늘숙제</h1>
+    <p class="sub">한 페이지 숙제 사진을 올리면, 틀린 번호만 알려줘요.</p>
+  </header>
+
+  <div id="setupNotice" class="notice" hidden>
+    채점 서버에 Gemini API 키가 아직 설정되지 않았어요. 관리자에게 문의해 주세요.
+  </div>
+
+  <section class="children" aria-label="아이 선택">
+    <button class="child-card grade3" data-child="grade3" type="button">
+      <span class="child-name" id="name-grade3">초3</span>
+      <span class="child-sub">초등학교 3학년</span>
+      <span class="child-status" id="status-grade3">숙제 시작</span>
+    </button>
+    <button class="child-card grade6" data-child="grade6" type="button">
+      <span class="child-name" id="name-grade6">초6</span>
+      <span class="child-sub">초등학교 6학년</span>
+      <span class="child-status" id="status-grade6">숙제 시작</span>
+    </button>
+  </section>
+  <p class="rename">이름 바꾸기: <input id="renameInput" type="text" placeholder="아이 이름" maxlength="10"> <button id="renameBtn" type="button">저장</button></p>
+
+  <section class="grade-box">
+    <label>과목
+      <select id="subject">
+        <option>수학</option><option>국어</option><option>영어</option>
+        <option>과학</option><option>사회</option><option>기타</option>
+      </select>
+    </label>
+    <label class="photo-label">숙제 한 페이지 사진
+      <input id="photo" type="file" accept="image/*" capture="environment">
+    </label>
+    <img id="preview" alt="" hidden>
+    <p id="focusLine" class="focus" hidden></p>
+    <button id="gradeBtn" type="button" class="primary">채점하기</button>
+    <p id="error" class="error" role="alert"></p>
+    <p id="loading" class="loading" hidden>채점하는 중이에요…</p>
+  </section>
+
+  <section id="result" class="result" hidden>
+    <h2 id="resultTitle"></h2>
+    <div id="wrongCircles" class="circles"></div>
+    <p id="resultNote" class="result-note"></p>
+    <button id="redoBtn" type="button">다시 풀고 사진 다시 올리기</button>
+  </section>
+
+  <section class="history">
+    <h2>채점 기록</h2>
+    <ul id="historyList"></ul>
+    <button id="clearHistory" type="button" class="small">기록 지우기</button>
+  </section>
+
+  <footer>
+    <p>사진은 채점할 때만 서버로 보내지고, 저장되지 않아요. 정답과 힌트는 알려주지 않아요.</p>
+  </footer>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
