@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.21.2","multer":"^2.5.0"},"description":"오늘숙제 공개 채점 서버 — 한 페이지 숙제 사진을 Gemini 비전으로 자동 채점해 틀린 번호만 돌려줍니다. 힌트/정답 없음.","engines":{"node":">=20"},"main":"server.js","name":"today-homework-grading-server","scripts":{"start":"node server.js"},"type":"commonjs","version":"1.0.0"}

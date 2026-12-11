@@ -1,0 +1,154 @@
+'use strict';
+/**
+ * 오늘숙제 공개 채점 서버
+ * - 한 페이지 숙제 사진 1장을 받아 Gemini 비전으로 채점합니다.
+ * - 응답은 { total, wrongNumbers } 만 반환합니다. 힌트/정답은 절대 반환하지 않습니다.
+ * - API 키는 환경변수 GEMINI_API_KEY 로만 읽습니다. 코드에 키를 넣지 마세요.
+ * - 기록은 서버에 저장하지 않습니다(무상태). 기록은 브라우저 localStorage에 둡니다.
+ */
+const express = require('express');
+const multer = require('multer');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+// gemini-2.0-flash는 2026-06-01 종료됐습니다. 기본값은 공식 문서 기준 안정 모델 gemini-3.8-flash입니다.
+// (2026-12-11 https://ai.google.dev/gemini-api/docs/models 확인)
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  fileFilter: (_req, file, cb) => {
+    const ok = ['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype);
+    cb(ok ? null : new Error('UNSUPPORTED_TYPE'), ok);
+  },
+});
+
+app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.json({ limit: '1mb' }));
+
+function gradingReady() {
+  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, gradingReady: gradingReady(), model: GEMINI_MODEL });
+});
+
+function buildPrompt({ subject, focusNumbers }) {
+  const focus = Array.isArray(focusNumbers) && focusNumbers.length
+    ? `다시 풀고 다시 올린 사진입니다. 이번에는 ${focusNumbers.join(', ')}번 문제만 채점하세요. 다른 문제는 채점하지 마세요.`
+    : '이 숙제 한 페이지에 있는 모든 번호 문제를 채점하세요.';
+  return [
+    '당신은 초등학교 숙제 채점기입니다. 사진을 보고 문제를 채점하세요.',
+    `과목: ${subject || '기타'}. ${focus}`,
+    '규칙:',
+    '1. 사진에 보이는 번호 문제마다, 아이가 쓴 답이 맞았는지 틀렸는지 판단하세요.',
+    '2. 답이 비어 있거나 읽을 수 없는 문제는 틀린 것으로 처리하세요.',
+    '3. 정답, 풀이, 힌트, 설명을 절대로 출력하지 마세요.',
+    '4. 출력은 JSON만 하세요. 다른 글자는 한 글자도 쓰지 마세요.',
+    '5. 사진이 숙제가 아니거나 너무 흐려서 읽을 수 없으면 {"unreadable": true} 만 출력하세요.',
+    '출력 형식: {"total": 전체 문제 수, "wrongNumbers": [틀린 문제 번호들]}',
+    '예: {"total": 5, "wrongNumbers": [2, 4]} — 전부 맞으면 wrongNumbers는 빈 배열입니다.',
+  ].join('\n');
+}
+
+function extractJson(text) {
+  if (!text) return null;
+  const m = text.match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try { return JSON.parse(m[0]); } catch { return null; }
+}
+
+app.post('/api/grade', upload.single('photo'), async (req, res) => {
+  if (!gradingReady()) {
+    return res.status(503).json({
+      error: 'API key not configured',
+      message: '채점 서버에 Gemini API 키가 아직 설정되지 않았어요. 관리자에게 문의해 주세요.',
+    });
+  }
+  if (!req.file) {
+    return res.status(400).json({ error: 'no_photo', message: '숙제 사진이 없어요. 한 페이지 사진을 찍어 올려주세요.' });
+  }
+
+  let focusNumbers = [];
+  try {
+    const raw = req.body.focusNumbers;
+    if (raw) {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (Array.isArray(parsed)) focusNumbers = parsed.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    }
+  } catch { focusNumbers = []; }
+
+  const subject = String(req.body.subject || '기타').slice(0, 20);
+  const prompt = buildPrompt({ subject, focusNumbers });
+  const base64 = req.file.buffer.toString('base64');
+
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
+    let apiRes;
+    try {
+      apiRes = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{
+            parts: [
+              { text: prompt },
+              { inline_data: { mime_type: req.file.mimetype, data: base64 } },
+            ],
+          }],
+          generationConfig: { temperature: 0, maxOutputTokens: 1024 },
+        }),
+      });
+    } finally { clearTimeout(timer); }
+
+    if (!apiRes.ok) {
+      const detail = await apiRes.text().catch(() => '');
+      console.error('Gemini error', apiRes.status, detail.slice(0, 500));
+      return res.status(502).json({ error: 'grading_failed', message: '채점하는 중에 문제가 생겼어요. 잠시 뒤 다시 올려주세요.' });
+    }
+    const data = await apiRes.json();
+    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    const parsed = extractJson(text);
+    if (!parsed) {
+      return res.status(502).json({ error: 'grading_failed', message: '채점 결과를 읽지 못했어요. 다시 찍어 올려주세요.' });
+    }
+    if (parsed.unreadable) {
+      return res.status(422).json({ error: 'unreadable', message: '사진을 읽지 못했어요. 다시 찍어 올려주세요.' });
+    }
+    const total = Number(parsed.total);
+    if (!Number.isInteger(total) || total <= 0) {
+      return res.status(422).json({ error: 'unreadable', message: '사진을 읽지 못했어요. 다시 찍어 올려주세요.' });
+    }
+    const wrong = [...new Set((Array.isArray(parsed.wrongNumbers) ? parsed.wrongNumbers : []).map(Number))]
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= total)
+      .sort((a, b) => a - b);
+    // 힌트/정답은 이 서버가 절대 만들지도, 돌려주지도 않습니다.
+    return res.json({ total, wrongNumbers: wrong });
+  } catch (err) {
+    console.error('Grade error', err && err.message);
+    return res.status(502).json({ error: 'grading_failed', message: '채점하는 중에 문제가 생겼어요. 잠시 뒤 다시 올려주세요.' });
+  }
+});
+
+// multer / 기타 에러 처리
+// eslint-disable-next-line no-unused-vars
+app.use((err, _req, res, _next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'file_too_large', message: '사진이 너무 커요. 5MB 이하로 올려주세요.' });
+  }
+  if (err && err.message === 'UNSUPPORTED_TYPE') {
+    return res.status(400).json({ error: 'unsupported_type', message: 'JPG, PNG, WebP 사진만 올릴 수 있어요.' });
+  }
+  console.error(err);
+  return res.status(500).json({ error: 'server_error', message: '서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' });
+});
+
+app.listen(PORT, () => {
+  console.log(`오늘숙제 채점 서버가 ${PORT}번 포트에서 실행 중입니다. gradingReady=${gradingReady()} model=${GEMINI_MODEL}`);
+});
