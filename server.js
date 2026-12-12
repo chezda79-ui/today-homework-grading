@@ -1,7 +1,9 @@
 'use strict';
 /**
  * 오늘숙제 공개 채점 서버
- * - 숙제 사진 여러 장(최대 10장)을 받아 Gemini 비전으로 한 번에 채점합니다.
+ * - 숙제 사진 여러 장(최대 10장)을 받아 Gemini 비전으로 채점합니다.
+ *   여러 장이면 페이지별로 나눠 병렬로 채점해 전체 대기 시간을 줄입니다
+ *   (다시 풀기 focusNumbers 채점은 번호 의미를 지키려고 한 번에 채점).
  *   사진 1장만 올려도 됩니다(기존 방식과 호환).
  * - 응답은 { total, wrongNumbers, recognized } 만 반환합니다.
  *   recognized는 틀린 번호에 대해 아이가 쓴 답을 그대로 옮긴 것입니다(오인식 확인용).
@@ -152,55 +154,90 @@ app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
   } catch { focusNumbers = []; }
 
   const subject = String(req.body.subject || '기타').slice(0, 20);
-  const prompt = buildPrompt({ subject, focusNumbers, pageCount: files.length });
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
 
-  try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
-    // 모든 사진을 한 번의 Gemini 호출에 함께 넣어 전체를 한 번에 채점합니다.
-    // (다시 풀기 focusNumbers의 total 의미가 페이지 수만큼 늘어나지 않게 하기 위함)
+  // 사진 묶음 하나를 Gemini 한 번으로 채점합니다.
+  async function gradeBatch(batchFiles) {
+    const prompt = buildPrompt({ subject, focusNumbers, pageCount: batchFiles.length });
     const requestBody = JSON.stringify({
       contents: [{
         parts: [
           { text: prompt },
-          ...files.map((file) => ({
+          ...batchFiles.map((file) => ({
             inline_data: { mime_type: file.mimetype, data: file.buffer.toString('base64') },
           })),
         ],
       }],
-      generationConfig: { temperature: 0, maxOutputTokens: 2048 },
+      // JSON만 받으면 파싱 실패 재시도가 줄고, 출력 토큰 상한을 낮추면 응답이 빨라집니다.
+      generationConfig: { temperature: 0, maxOutputTokens: 1024, responseMimeType: 'application/json' },
     });
     const apiRes = await callGeminiWithRetry(url, requestBody);
-
     if (!apiRes.ok) {
       const detail = await apiRes.text().catch(() => '');
       console.error('Gemini error', apiRes.status, detail.slice(0, 500));
-      return res.status(502).json({ error: 'grading_failed', message: '채점하는 중에 문제가 생겼어요. 잠시 뒤 다시 올려주세요.' });
+      const err = new Error('grading_failed');
+      err.status = 502;
+      err.messageKo = '채점하는 중에 문제가 생겼어요. 잠시 뒤 다시 올려주세요.';
+      throw err;
     }
     const data = await apiRes.json();
-    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    const text = data?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('') || '';
     const parsed = extractJson(text);
     if (!parsed) {
-      return res.status(502).json({ error: 'grading_failed', message: '채점 결과를 읽지 못했어요. 다시 찍어 올려주세요.' });
+      const err = new Error('grading_failed');
+      err.status = 502;
+      err.messageKo = '채점 결과를 읽지 못했어요. 다시 찍어 올려주세요.';
+      throw err;
     }
     if (parsed.unreadable) {
-      return res.status(422).json({ error: 'unreadable', message: '사진을 읽지 못했어요. 다시 찍어 올려주세요.' });
+      const err = new Error('unreadable');
+      err.status = 422;
+      err.messageKo = '사진을 읽지 못했어요. 다시 찍어 올려주세요.';
+      throw err;
     }
     const total = Number(parsed.total);
     if (!Number.isInteger(total) || total <= 0) {
-      return res.status(422).json({ error: 'unreadable', message: '사진을 읽지 못했어요. 다시 찍어 올려주세요.' });
+      const err = new Error('unreadable');
+      err.status = 422;
+      err.messageKo = '사진을 읽지 못했어요. 다시 찍어 올려주세요.';
+      throw err;
     }
     // 문제 번호가 1부터 시작하지 않을 수 있습니다(예: 9~16번, 전체 8문제).
     // 그래서 total을 상한으로 쓰지 않습니다. 다시 푼 사진이면 focusNumbers에
     // 있는 번호만 남깁니다.
     const focusSet = focusNumbers.length ? new Set(focusNumbers) : null;
-    const wrong = [...new Set((Array.isArray(parsed.wrongNumbers) ? parsed.wrongNumbers : []).map(Number))]
+    const wrongNumbers = [...new Set((Array.isArray(parsed.wrongNumbers) ? parsed.wrongNumbers : []).map(Number))]
       .filter((n) => Number.isInteger(n) && n >= 1 && (!focusSet || focusSet.has(n)))
       .sort((a, b) => a - b);
-    const recognized = sanitizeRecognized(parsed.recognized, wrong);
+    return { total, wrongNumbers, recognized: sanitizeRecognized(parsed.recognized, wrongNumbers) };
+  }
+
+  try {
+    // 속도: 여러 장이면 페이지별로 병렬 채점합니다. 한 번에 다 넣으면
+    // 모델이 모든 페이지를 순서대로 읽어 오래 걸리고, 한 장이 막히면
+    // 전체가 늦어집니다. 다시 풀기(focusNumbers)는 같은 번호가 여러 장에
+    // 나뉠 수 있어 기존처럼 한 번에 채점합니다.
+    const batches = focusNumbers.length || files.length === 1
+      ? [files]
+      : files.map((file) => [file]);
+    const parts = await Promise.all(batches.map((batch) => gradeBatch(batch)));
+    const total = parts.reduce((sum, part) => sum + part.total, 0);
+    const wrong = [...new Set(parts.flatMap((part) => part.wrongNumbers))].sort((a, b) => a - b);
+    const recognized = {};
+    for (const part of parts) {
+      for (const n of wrong) {
+        if (!recognized[String(n)] && part.recognized[String(n)]) {
+          recognized[String(n)] = part.recognized[String(n)];
+        }
+      }
+    }
     // 힌트/정답/풀이는 이 서버가 절대 만들지도, 돌려주지도 않습니다.
     // recognized는 틀린 번호에 대해 아이가 쓴 답을 옮긴 것만 담습니다.
     return res.json({ total, wrongNumbers: wrong, recognized });
   } catch (err) {
+    if (err && err.status) {
+      return res.status(err.status).json({ error: err.message, message: err.messageKo });
+    }
     console.error('Grade error', err && err.message);
     return res.status(502).json({ error: 'grading_failed', message: '채점하는 중에 문제가 생겼어요. 잠시 뒤 다시 올려주세요.' });
   }
