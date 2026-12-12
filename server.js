@@ -61,6 +61,51 @@ function extractJson(text) {
   try { return JSON.parse(m[0]); } catch { return null; }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Gemini가 503(과부하)/429(요청 제한)를 주거나 네트워크 타임아웃이 나면
+// 잠시 쉬었다가 자동으로 다시 시도합니다. 총 3번까지 시도하고,
+// 그래도 실패하면 마지막 응답/에러를 그대로 돌려줘 호출부가 502를 반환합니다.
+async function callGeminiWithRetry(url, requestBody) {
+  const delaysMs = [2000, 5000]; // 1차 실패 후 2초, 2차 실패 후 5초 대기
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
+    try {
+      const apiRes = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: requestBody,
+      });
+
+      const retryable = apiRes.status === 503 || apiRes.status === 429;
+      if (!retryable || attempt === 3) {
+        return apiRes;
+      }
+
+      const detail = await apiRes.text().catch(() => '');
+      console.error('Gemini error', apiRes.status, detail.slice(0, 500), `(attempt ${attempt}/3, retrying)`);
+    } catch (err) {
+      // 네트워크 오류/타임아웃(abort)도 재시도 대상입니다.
+      lastError = err;
+      if (attempt === 3) throw err;
+      console.error('Gemini request failed', err && err.message, `(attempt ${attempt}/3, retrying)`);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    await sleep(delaysMs[attempt - 1]);
+  }
+
+  // 도달할 수 없는 경로지만, 안전하게 마지막 에러를 던집니다.
+  throw lastError || new Error('Gemini request failed');
+}
+
 app.post('/api/grade', upload.single('photo'), async (req, res) => {
   if (!gradingReady()) {
     return res.status(503).json({
@@ -87,25 +132,16 @@ app.post('/api/grade', upload.single('photo'), async (req, res) => {
 
   try {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 60000);
-    let apiRes;
-    try {
-      apiRes = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: prompt },
-              { inline_data: { mime_type: req.file.mimetype, data: base64 } },
-            ],
-          }],
-          generationConfig: { temperature: 0, maxOutputTokens: 1024 },
-        }),
-      });
-    } finally { clearTimeout(timer); }
+    const requestBody = JSON.stringify({
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inline_data: { mime_type: req.file.mimetype, data: base64 } },
+        ],
+      }],
+      generationConfig: { temperature: 0, maxOutputTokens: 1024 },
+    });
+    const apiRes = await callGeminiWithRetry(url, requestBody);
 
     if (!apiRes.ok) {
       const detail = await apiRes.text().catch(() => '');
@@ -125,8 +161,12 @@ app.post('/api/grade', upload.single('photo'), async (req, res) => {
     if (!Number.isInteger(total) || total <= 0) {
       return res.status(422).json({ error: 'unreadable', message: '사진을 읽지 못했어요. 다시 찍어 올려주세요.' });
     }
+    // 문제 번호가 1부터 시작하지 않을 수 있습니다(예: 9~16번, 전체 8문제).
+    // 그래서 total을 상한으로 쓰지 않습니다. 다시 푼 사진이면 focusNumbers에
+    // 있는 번호만 남깁니다.
+    const focusSet = focusNumbers.length ? new Set(focusNumbers) : null;
     const wrong = [...new Set((Array.isArray(parsed.wrongNumbers) ? parsed.wrongNumbers : []).map(Number))]
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= total)
+      .filter((n) => Number.isInteger(n) && n >= 1 && (!focusSet || focusSet.has(n)))
       .sort((a, b) => a - b);
     // 힌트/정답은 이 서버가 절대 만들지도, 돌려주지도 않습니다.
     return res.json({ total, wrongNumbers: wrong });
