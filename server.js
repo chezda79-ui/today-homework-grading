@@ -1,7 +1,8 @@
 'use strict';
 /**
  * 오늘숙제 공개 채점 서버
- * - 한 페이지 숙제 사진 1장을 받아 Gemini 비전으로 채점합니다.
+ * - 숙제 사진 여러 장(최대 10장)을 받아 Gemini 비전으로 한 번에 채점합니다.
+ *   사진 1장만 올려도 됩니다(기존 방식과 호환).
  * - 응답은 { total, wrongNumbers } 만 반환합니다. 힌트/정답은 절대 반환하지 않습니다.
  * - API 키는 환경변수 GEMINI_API_KEY 로만 읽습니다. 코드에 키를 넣지 마세요.
  * - 기록은 서버에 저장하지 않습니다(무상태). 기록은 브라우저 localStorage에 둡니다.
@@ -16,11 +17,13 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 // gemini-2.0-flash는 2026-06-01 종료됐습니다. 기본값은 공식 문서 기준 안정 모델 gemini-3.8-flash입니다.
 // (2026-12-11 https://ai.google.dev/gemini-api/docs/models 확인)
 
+const MAX_PHOTOS = 10;
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 5 * 1024 * 1024, files: MAX_PHOTOS }, // 장당 5MB, 최대 10장
   fileFilter: (_req, file, cb) => {
-    const ok = ['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype);
+    // 갤러리에서 고른 아이폰 사진(HEIC/HEIF)도 받을 수 있게 포함합니다.
+    const ok = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'].includes(file.mimetype);
     cb(ok ? null : new Error('UNSUPPORTED_TYPE'), ok);
   },
 });
@@ -36,19 +39,21 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, gradingReady: gradingReady(), model: GEMINI_MODEL });
 });
 
-function buildPrompt({ subject, focusNumbers }) {
+function buildPrompt({ subject, focusNumbers, pageCount }) {
+  const pages = Number.isInteger(pageCount) && pageCount > 0 ? pageCount : 1;
   const focus = Array.isArray(focusNumbers) && focusNumbers.length
-    ? `다시 풀고 다시 올린 사진입니다. 이번에는 ${focusNumbers.join(', ')}번 문제만 채점하세요. 다른 문제는 채점하지 마세요.`
-    : '이 숙제 한 페이지에 있는 모든 번호 문제를 채점하세요.';
+    ? `다시 풀고 다시 올린 사진입니다. 이번에는 ${focusNumbers.join(', ')}번 문제만 채점하세요. 다른 문제는 채점하지 마세요. total은 채점한 그 문제들의 수입니다.`
+    : `첨부된 숙제 사진 ${pages}장에 있는 모든 번호 문제를 빠짐없이 채점하세요.`;
   return [
     '당신은 초등학교 숙제 채점기입니다. 사진을 보고 문제를 채점하세요.',
-    `과목: ${subject || '기타'}. ${focus}`,
+    `과목: ${subject || '기타'}. 사진은 총 ${pages}장입니다. ${focus}`,
     '규칙:',
-    '1. 사진에 보이는 번호 문제마다, 아이가 쓴 답이 맞았는지 틀렸는지 판단하세요.',
-    '2. 답이 비어 있거나 읽을 수 없는 문제는 틀린 것으로 처리하세요.',
-    '3. 정답, 풀이, 힌트, 설명을 절대로 출력하지 마세요.',
-    '4. 출력은 JSON만 하세요. 다른 글자는 한 글자도 쓰지 마세요.',
-    '5. 사진이 숙제가 아니거나 너무 흐려서 읽을 수 없으면 {"unreadable": true} 만 출력하세요.',
+    '1. 모든 사진의 모든 페이지를 순서대로 확인하고, 보이는 번호 문제마다 아이가 쓴 답이 맞았는지 틀렸는지 판단하세요. 어느 페이지도 건너뛰지 마세요.',
+    '2. total은 모든 사진에 있는 채점 대상 문제 수의 합계입니다. wrongNumbers는 모든 사진에서 틀린 문제 번호를 합친 목록입니다.',
+    '3. 답이 비어 있거나 읽을 수 없는 문제는 틀린 것으로 처리하세요.',
+    '4. 정답, 풀이, 힌트, 설명을 절대로 출력하지 마세요.',
+    '5. 출력은 JSON만 하세요. 다른 글자는 한 글자도 쓰지 마세요.',
+    '6. 사진이 숙제가 아니거나 너무 흐려서 읽을 수 없으면 {"unreadable": true} 만 출력하세요.',
     '출력 형식: {"total": 전체 문제 수, "wrongNumbers": [틀린 문제 번호들]}',
     '예: {"total": 5, "wrongNumbers": [2, 4]} — 전부 맞으면 wrongNumbers는 빈 배열입니다.',
   ].join('\n');
@@ -106,15 +111,16 @@ async function callGeminiWithRetry(url, requestBody) {
   throw lastError || new Error('Gemini request failed');
 }
 
-app.post('/api/grade', upload.single('photo'), async (req, res) => {
+app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
   if (!gradingReady()) {
     return res.status(503).json({
       error: 'API key not configured',
       message: '채점 서버에 Gemini API 키가 아직 설정되지 않았어요. 관리자에게 문의해 주세요.',
     });
   }
-  if (!req.file) {
-    return res.status(400).json({ error: 'no_photo', message: '숙제 사진이 없어요. 한 페이지 사진을 찍어 올려주세요.' });
+  const files = Array.isArray(req.files) ? req.files : [];
+  if (!files.length) {
+    return res.status(400).json({ error: 'no_photo', message: '숙제 사진이 없어요. 사진을 찍거나 갤러리에서 골라 올려주세요.' });
   }
 
   let focusNumbers = [];
@@ -127,16 +133,19 @@ app.post('/api/grade', upload.single('photo'), async (req, res) => {
   } catch { focusNumbers = []; }
 
   const subject = String(req.body.subject || '기타').slice(0, 20);
-  const prompt = buildPrompt({ subject, focusNumbers });
-  const base64 = req.file.buffer.toString('base64');
+  const prompt = buildPrompt({ subject, focusNumbers, pageCount: files.length });
 
   try {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
+    // 모든 사진을 한 번의 Gemini 호출에 함께 넣어 전체를 한 번에 채점합니다.
+    // (다시 풀기 focusNumbers의 total 의미가 페이지 수만큼 늘어나지 않게 하기 위함)
     const requestBody = JSON.stringify({
       contents: [{
         parts: [
           { text: prompt },
-          { inline_data: { mime_type: req.file.mimetype, data: base64 } },
+          ...files.map((file) => ({
+            inline_data: { mime_type: file.mimetype, data: file.buffer.toString('base64') },
+          })),
         ],
       }],
       generationConfig: { temperature: 0, maxOutputTokens: 1024 },
@@ -180,10 +189,13 @@ app.post('/api/grade', upload.single('photo'), async (req, res) => {
 // eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {
   if (err && err.code === 'LIMIT_FILE_SIZE') {
-    return res.status(413).json({ error: 'file_too_large', message: '사진이 너무 커요. 5MB 이하로 올려주세요.' });
+    return res.status(413).json({ error: 'file_too_large', message: '사진이 너무 커요. 한 장에 5MB 이하로 올려주세요.' });
+  }
+  if (err && (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE')) {
+    return res.status(400).json({ error: 'too_many_photos', message: `사진은 한 번에 ${MAX_PHOTOS}장까지 올릴 수 있어요.` });
   }
   if (err && err.message === 'UNSUPPORTED_TYPE') {
-    return res.status(400).json({ error: 'unsupported_type', message: 'JPG, PNG, WebP 사진만 올릴 수 있어요.' });
+    return res.status(400).json({ error: 'unsupported_type', message: '사진 파일만 올릴 수 있어요.' });
   }
   console.error(err);
   return res.status(500).json({ error: 'server_error', message: '서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' });
