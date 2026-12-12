@@ -9,6 +9,12 @@ let lastWrong = []; // 다시 풀기용: 마지막 틀린 번호들
 const MAX_PHOTOS = 10;
 let selectedFiles = []; // 갤러리/카메라에서 고른 사진들 (여러 번 나눠 골라도 쌓입니다)
 let previewUrls = [];
+let lastResult = null; // 토스 앱으로 보낼 마지막 채점 결과
+const compressedCache = new Map(); // 고른 직후 미리 줄여 두는 사진 캐시
+
+// 토스 미니앱 딥링크. Apps in Toss SDK 문서 기준 intoss:// 스킴을 씁니다.
+// 결과는 r 파라미터에 base64url(JSON)으로 담아 보냅니다(힌트/정답 없음).
+const TOSS_DEEP_LINK = 'intoss://today-homework';
 
 function loadNames() {
   try {
@@ -77,13 +83,12 @@ async function checkHealth() {
 }
 
 // 업로드 전에 사진을 줄입니다. 휴대폰 사진은 한 장에 몇 MB씩이라
-// 그대로 올리면 오래 걸려요. 긴 쪽 2048px, JPEG 품질 0.85면
-// 원본보다 용량은 크게 줄면서 손글씨(특히 π 같은 작은 기호)를
-// 1600px보다 또렷하게 읽을 수 있어요.
-const MAX_IMAGE_SIDE = 2048;
-const JPEG_QUALITY = 0.85;
+// 그대로 올리면 오래 걸려요. 한 장만 올릴 때는 손글씨(특히 π 같은
+// 작은 기호)를 또렷하게 읽도록 긴 쪽 2048px로, 여러 장일 때는
+// 페이지마다 따로 채점하므로 1600px로 줄여 전체 용량과 시간을 줄입니다.
+const JPEG_QUALITY = 0.82;
 
-async function compressImage(file) {
+async function compressImage(file, maxSide) {
   try {
     let bitmap;
     if (typeof createImageBitmap === 'function') {
@@ -100,7 +105,7 @@ async function compressImage(file) {
     const srcW = bitmap.width;
     const srcH = bitmap.height;
     if (!srcW || !srcH) throw new Error('no size');
-    const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(srcW, srcH));
+    const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(srcW * scale));
     canvas.height = Math.max(1, Math.round(srcH * scale));
@@ -192,6 +197,14 @@ $('photo').addEventListener('change', (e) => {
   // 다음에 또 고를 수 있게 입력값을 비웁니다. 고른 사진은 selectedFiles에 남아 있어요.
   e.target.value = '';
   renderPreviews();
+  // 채점 버튼을 누르기 전에 미리 줄여 두고, 서버도 깨워 둡니다.
+  // (무료 서버는 쉬고 있으면 첫 응답이 오래 걸려요.)
+  checkHealth();
+  for (const file of selectedFiles) {
+    if (!compressedCache.has(file)) {
+      compressedCache.set(file, compressImage(file, selectedFiles.length > 1 ? 1600 : 2048));
+    }
+  }
 });
 
 $('gradeBtn').addEventListener('click', async () => {
@@ -203,7 +216,8 @@ $('gradeBtn').addEventListener('click', async () => {
   try {
     // 먼저 사진을 줄여서 올립니다. 큰 사진도 줄이면 5MB 안에 들어와요.
     $('loading').textContent = '사진을 줄이는 중이에요…';
-    const uploadFiles = await Promise.all(files.map((file) => compressImage(file)));
+    const maxSide = files.length > 1 ? 1600 : 2048;
+    const uploadFiles = await Promise.all(files.map((file) => compressedCache.get(file) || compressImage(file, maxSide)));
     if (uploadFiles.some((file) => file.size > 5 * 1024 * 1024)) {
       $('error').textContent = '사진이 너무 커요. 한 장에 5MB 이하로 올려주세요.';
       return;
@@ -255,6 +269,16 @@ $('gradeBtn').addEventListener('click', async () => {
     $('resultNote').textContent = wrong.length
       ? `${wrong.join(', ')}번만 다시 풀어보세요.`
       : '오늘 숙제 끝!';
+    lastResult = {
+      v: 1,
+      date: new Date().toLocaleDateString('en-CA'),
+      at: Date.now(),
+      subject: $('subject').value,
+      child: selectedChild,
+      total,
+      wrongNumbers: wrong,
+      recognized,
+    };
     const thumb = await makeThumb(files[0]);
     const list = loadHistory();
     list.unshift({ at: Date.now(), subject: $('subject').value, total, wrongNumbers: wrong, recognized, thumb, photoCount: files.length });
@@ -268,6 +292,14 @@ $('gradeBtn').addEventListener('click', async () => {
     $('loading').hidden = true;
     $('gradeBtn').disabled = false;
   }
+});
+
+$('tossBtn').addEventListener('click', () => {
+  if (!lastResult) return;
+  const json = JSON.stringify(lastResult);
+  const encoded = btoa(unescape(encodeURIComponent(json)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  window.location.href = `${TOSS_DEEP_LINK}?r=${encoded}`;
 });
 
 $('redoBtn').addEventListener('click', () => {
