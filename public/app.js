@@ -77,10 +77,11 @@ async function checkHealth() {
 }
 
 // 업로드 전에 사진을 줄입니다. 휴대폰 사진은 한 장에 몇 MB씩이라
-// 그대로 올리면 오래 걸려요. 긴 쪽 1600px, JPEG 품질 0.82면
-// 숙제 글씨를 읽기에 충분하면서 용량이 크게 줄어요.
-const MAX_IMAGE_SIDE = 1600;
-const JPEG_QUALITY = 0.82;
+// 그대로 올리면 오래 걸려요. 긴 쪽 2048px, JPEG 품질 0.85면
+// 원본보다 용량은 크게 줄면서 손글씨(특히 π 같은 작은 기호)를
+// 1600px보다 또렷하게 읽을 수 있어요.
+const MAX_IMAGE_SIDE = 2048;
+const JPEG_QUALITY = 0.85;
 
 async function compressImage(file) {
   try {
