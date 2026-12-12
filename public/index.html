@@ -10,7 +10,7 @@
 <main class="wrap">
   <header>
     <h1>오늘숙제</h1>
-    <p class="sub">한 페이지 숙제 사진을 올리면, 틀린 번호만 알려줘요.</p>
+    <p class="sub">숙제 사진을 올리면, 틀린 번호만 알려줘요. 여러 장도 한 번에 돼요.</p>
   </header>
 
   <div id="setupNotice" class="notice" hidden>
@@ -38,10 +38,12 @@
         <option>과학</option><option>사회</option><option>기타</option>
       </select>
     </label>
-    <label class="photo-label">숙제 한 페이지 사진
-      <input id="photo" type="file" accept="image/*" capture="environment">
+    <label class="photo-label">숙제 사진 (여러 장 가능)
+      <input id="photo" type="file" accept="image/*" multiple>
     </label>
-    <img id="preview" alt="" hidden>
+    <p class="photo-hint">사진을 찍거나 갤러리에서 골라 올릴 수 있어요. 한 번에 최대 10장까지 돼요.</p>
+    <p id="photoCount" class="photo-count" hidden></p>
+    <div id="previewList" class="preview-list"></div>
     <p id="focusLine" class="focus" hidden></p>
     <button id="gradeBtn" type="button" class="primary">채점하기</button>
     <p id="error" class="error" role="alert"></p>

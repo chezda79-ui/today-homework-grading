@@ -5,6 +5,9 @@
 const $ = (id) => document.getElementById(id);
 let selectedChild = localStorage.getItem('oh-child') || 'grade3';
 let lastWrong = []; // 다시 풀기용: 마지막 틀린 번호들
+const MAX_PHOTOS = 10;
+let selectedFiles = []; // 갤러리/카메라에서 고른 사진들 (여러 번 나눠 골라도 쌓입니다)
+let previewUrls = [];
 
 function loadNames() {
   try {
@@ -32,7 +35,7 @@ function renderHistory() {
   for (const item of list) {
     const li = document.createElement('li');
     const when = new Date(item.at).toLocaleString('ko-KR');
-    li.textContent = `${when} · ${item.subject} · ${item.total}문제 중 ${item.total - item.wrongNumbers.length}문제 맞았어요` +
+    li.textContent = `${when} · ${item.subject}${item.photoCount ? ` · 사진 ${item.photoCount}장` : ''} · ${item.total}문제 중 ${item.total - item.wrongNumbers.length}문제 맞았어요` +
       (item.wrongNumbers.length ? ` · 틀린 번호: ${item.wrongNumbers.join(', ')}번` : ' · 다 맞았어요!');
     if (item.thumb) {
       const img = document.createElement('img');
@@ -78,25 +81,72 @@ function makeThumb(file) {
   });
 }
 
+function renderPreviews() {
+  previewUrls.forEach((url) => URL.revokeObjectURL(url));
+  previewUrls = [];
+  const list = $('previewList');
+  list.innerHTML = '';
+  selectedFiles.forEach((file, index) => {
+    const url = URL.createObjectURL(file);
+    previewUrls.push(url);
+    const box = document.createElement('div');
+    box.className = 'preview-item';
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = `선택한 숙제 사진 ${index + 1}`;
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'preview-remove';
+    removeBtn.textContent = '×';
+    removeBtn.setAttribute('aria-label', `${index + 1}번째 사진 지우기`);
+    removeBtn.addEventListener('click', () => {
+      selectedFiles.splice(index, 1);
+      $('error').textContent = '';
+      renderPreviews();
+    });
+    box.appendChild(img);
+    box.appendChild(removeBtn);
+    list.appendChild(box);
+  });
+  const count = $('photoCount');
+  count.hidden = !selectedFiles.length;
+  count.textContent = selectedFiles.length ? `사진 ${selectedFiles.length}장 선택했어요.` : '';
+}
+
+function clearSelectedPhotos() {
+  selectedFiles = [];
+  $('photo').value = '';
+  renderPreviews();
+}
+
 $('photo').addEventListener('change', (e) => {
-  const file = e.target.files[0];
-  const prev = $('preview');
-  if (!file) { prev.hidden = true; return; }
-  prev.src = URL.createObjectURL(file);
-  prev.hidden = false;
-  $('error').textContent = '';
+  const picked = [...e.target.files];
+  // 같은 사진을 다시 골라도 중복으로 쌓이지 않게 합니다.
+  for (const file of picked) {
+    const dup = selectedFiles.some((f) => f.name === file.name && f.size === file.size && f.lastModified === file.lastModified);
+    if (!dup) selectedFiles.push(file);
+  }
+  if (selectedFiles.length > MAX_PHOTOS) {
+    selectedFiles = selectedFiles.slice(0, MAX_PHOTOS);
+    $('error').textContent = `사진은 한 번에 ${MAX_PHOTOS}장까지 올릴 수 있어요.`;
+  } else {
+    $('error').textContent = '';
+  }
+  // 다음에 또 고를 수 있게 입력값을 비웁니다. 고른 사진은 selectedFiles에 남아 있어요.
+  e.target.value = '';
+  renderPreviews();
 });
 
 $('gradeBtn').addEventListener('click', async () => {
-  const file = $('photo').files[0];
-  if (!file) { $('error').textContent = '숙제 사진을 먼저 올려주세요.'; return; }
-  if (file.size > 5 * 1024 * 1024) { $('error').textContent = '사진이 너무 커요. 5MB 이하로 올려주세요.'; return; }
+  const files = selectedFiles.slice();
+  if (!files.length) { $('error').textContent = '숙제 사진을 먼저 올려주세요.'; return; }
+  if (files.some((file) => file.size > 5 * 1024 * 1024)) { $('error').textContent = '사진이 너무 커요. 한 장에 5MB 이하로 올려주세요.'; return; }
   $('error').textContent = '';
   $('loading').hidden = false;
   $('gradeBtn').disabled = true;
   try {
     const fd = new FormData();
-    fd.append('photo', file);
+    files.forEach((file) => fd.append('photo', file));
     fd.append('subject', $('subject').value);
     fd.append('focusNumbers', JSON.stringify(lastWrong));
     const r = await fetch('/api/grade', { method: 'POST', body: fd });
@@ -123,9 +173,9 @@ $('gradeBtn').addEventListener('click', async () => {
     $('resultNote').textContent = wrong.length
       ? `${wrong.join(', ')}번만 다시 풀어보세요.`
       : '오늘 숙제 끝!';
-    const thumb = await makeThumb(file);
+    const thumb = await makeThumb(files[0]);
     const list = loadHistory();
-    list.unshift({ at: Date.now(), subject: $('subject').value, total, wrongNumbers: wrong, thumb });
+    list.unshift({ at: Date.now(), subject: $('subject').value, total, wrongNumbers: wrong, thumb, photoCount: files.length });
     saveHistory(list);
     lastWrong = wrong;
     renderHistory();
@@ -139,8 +189,7 @@ $('gradeBtn').addEventListener('click', async () => {
 });
 
 $('redoBtn').addEventListener('click', () => {
-  $('photo').value = '';
-  $('preview').hidden = true;
+  clearSelectedPhotos();
   $('result').hidden = true;
   $('error').textContent = '';
   document.querySelector('.grade-box').scrollIntoView({ behavior: 'smooth' });
