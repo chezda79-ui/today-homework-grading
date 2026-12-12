@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>인증서 복사</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; line-height: 1.6; }
+  button { display: block; width: 100%; padding: 16px; margin: 12px 0; font-size: 18px; }
+  button:disabled { opacity: 0.4; }
+  #status { font-size: 18px; margin: 16px 0; }
+</style>
+</head>
+<body>
+<h1>인증서 복사</h1>
+<p>다운로드한 zip 파일을 선택하세요. 파일 내용은 이 브라우저 안에서만 열리고, 어디에도 전송되지 않습니다.</p>
+<input id="file" type="file" accept=".zip">
+<div id="status">파일을 선택해 주세요.</div>
+<button id="copyCrt" disabled>1. 인증서(.crt) 복사</button>
+<button id="copyKey" disabled>2. 키(.key) 복사</button>
+<script>
+let crtText = '';
+let keyText = '';
+
+async function inflateRaw(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function unzipEntries(buf) {
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  // Find End Of Central Directory record
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= 0; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('zip 형식이 아니에요');
+  const count = view.getUint16(eocd + 10, true);
+  let offset = view.getUint32(eocd + 16, true);
+  const entries = [];
+  const decoder = new TextDecoder();
+  for (let n = 0; n < count; n++) {
+    if (view.getUint32(offset, true) !== 0x02014b50) break;
+    const method = view.getUint16(offset + 10, true);
+    const compSize = view.getUint32(offset + 20, true);
+    const nameLen = view.getUint16(offset + 28, true);
+    const extraLen = view.getUint16(offset + 30, true);
+    const commentLen = view.getUint16(offset + 32, true);
+    const localOffset = view.getUint32(offset + 42, true);
+    const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLen));
+    // Local header
+    const lNameLen = view.getUint16(localOffset + 26, true);
+    const lExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const comp = bytes.subarray(dataStart, dataStart + compSize);
+    let data;
+    if (method === 0) data = comp;
+    else if (method === 8) data = await inflateRaw(comp);
+    else throw new Error('지원하지 않는 압축 방식이에요');
+    entries.push({ name, text: decoder.decode(data) });
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  document.getElementById('status').textContent = label + ' 복사됐어요. Render 탭의 VALUE 칸에 붙여넣으세요.';
+}
+
+document.getElementById('file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const status = document.getElementById('status');
+  try {
+    const entries = await unzipEntries(await file.arrayBuffer());
+    const crt = entries.find(en => /\.(crt|pem|cer)$/i.test(en.name));
+    const key = entries.find(en => /\.key$/i.test(en.name));
+    if (!crt || !key) {
+      status.textContent = 'zip 안에서 .crt 또는 .key 파일을 찾지 못했어요. 파일 목록: ' + entries.map(en => en.name).join(', ');
+      return;
+    }
+    crtText = crt.text.trim();
+    keyText = key.text.trim();
+    document.getElementById('copyCrt').disabled = false;
+    document.getElementById('copyKey').disabled = false;
+    status.textContent = '준비됐어요. 아래 1번 버튼부터 눌러 복사하세요.';
+  } catch (err) {
+    status.textContent = '파일을 여는 데 실패했어요: ' + err.message;
+  }
+});
+
+document.getElementById('copyCrt').addEventListener('click', () => copyText(crtText, '인증서(.crt)가'));
+document.getElementById('copyKey').addEventListener('click', () => copyText(keyText, '키(.key)가'));
+</script>
+</body>
+</html>
