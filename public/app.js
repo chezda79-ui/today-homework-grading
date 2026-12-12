@@ -65,6 +65,51 @@ async function checkHealth() {
   } catch { $('setupNotice').hidden = false; }
 }
 
+// 업로드 전에 사진을 줄입니다. 휴대폰 사진은 한 장에 몇 MB씩이라
+// 그대로 올리면 오래 걸려요. 긴 쪽 1600px, JPEG 품질 0.82면
+// 숙제 글씨를 읽기에 충분하면서 용량이 크게 줄어요.
+const MAX_IMAGE_SIDE = 1600;
+const JPEG_QUALITY = 0.82;
+
+async function compressImage(file) {
+  try {
+    let bitmap;
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(file);
+    } else {
+      bitmap = await new Promise((resolve, reject) => {
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('decode failed')); };
+        img.src = url;
+      });
+    }
+    const srcW = bitmap.width;
+    const srcH = bitmap.height;
+    if (!srcW || !srcH) throw new Error('no size');
+    const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(srcW, srcH));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(srcW * scale));
+    canvas.height = Math.max(1, Math.round(srcH * scale));
+    const ctx = canvas.getContext('2d');
+    // JPEG는 투명도가 없어서 배경을 흰색으로 채웁니다.
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    if (typeof bitmap.close === 'function') bitmap.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY));
+    if (!blob) throw new Error('encode failed');
+    // 줄인 파일이 원본보다 크면(작은 사진 등) 원본을 그대로 씁니다.
+    if (blob.size >= file.size && file.size <= 5 * 1024 * 1024) return file;
+    const name = (file.name || 'photo').replace(/\.[^.]+$/, '') + '.jpg';
+    return new File([blob], name, { type: 'image/jpeg', lastModified: Date.now() });
+  } catch {
+    // HEIC처럼 브라우저가 못 여는 사진은 원본 그대로 올립니다.
+    return file;
+  }
+}
+
 function makeThumb(file) {
   return new Promise((resolve) => {
     const img = new Image();
@@ -140,13 +185,20 @@ $('photo').addEventListener('change', (e) => {
 $('gradeBtn').addEventListener('click', async () => {
   const files = selectedFiles.slice();
   if (!files.length) { $('error').textContent = '숙제 사진을 먼저 올려주세요.'; return; }
-  if (files.some((file) => file.size > 5 * 1024 * 1024)) { $('error').textContent = '사진이 너무 커요. 한 장에 5MB 이하로 올려주세요.'; return; }
   $('error').textContent = '';
   $('loading').hidden = false;
   $('gradeBtn').disabled = true;
   try {
+    // 먼저 사진을 줄여서 올립니다. 큰 사진도 줄이면 5MB 안에 들어와요.
+    $('loading').textContent = '사진을 줄이는 중이에요…';
+    const uploadFiles = await Promise.all(files.map((file) => compressImage(file)));
+    if (uploadFiles.some((file) => file.size > 5 * 1024 * 1024)) {
+      $('error').textContent = '사진이 너무 커요. 한 장에 5MB 이하로 올려주세요.';
+      return;
+    }
+    $('loading').textContent = '채점 중이에요…';
     const fd = new FormData();
-    files.forEach((file) => fd.append('photo', file));
+    uploadFiles.forEach((file) => fd.append('photo', file));
     fd.append('subject', $('subject').value);
     fd.append('focusNumbers', JSON.stringify(lastWrong));
     const r = await fetch('/api/grade', { method: 'POST', body: fd });
