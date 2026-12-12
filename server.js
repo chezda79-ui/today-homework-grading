@@ -14,6 +14,7 @@
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
+const { registerPushRoutes } = require('./push');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -38,6 +39,9 @@ app.use(express.json({ limit: '1mb' }));
 function gradingReady() {
   return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
 }
+
+// 서버 발송 푸시: 등록/시간 설정/스케줄러 (push.js 참고)
+registerPushRoutes(app);
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, gradingReady: gradingReady(), model: GEMINI_MODEL });
