@@ -1,7 +1,8 @@
 'use strict';
 // 오늘숙제 공개 채점 — 프론트엔드
 // 기록은 브라우저 localStorage에만 저장합니다. 서버는 무상태입니다.
-// 채점 결과는 틀린 번호만 보여줍니다. 힌트/정답은 UI에도, API 응답에도 없습니다.
+// 채점 결과는 틀린 번호와, 그 번호에 대해 아이가 쓴 답으로 인식한 것만 보여줍니다.
+// 힌트/정답/풀이는 UI에도, API 응답에도 없습니다.
 const $ = (id) => document.getElementById(id);
 let selectedChild = localStorage.getItem('oh-child') || 'grade3';
 let lastWrong = []; // 다시 풀기용: 마지막 틀린 번호들
@@ -37,6 +38,16 @@ function renderHistory() {
     const when = new Date(item.at).toLocaleString('ko-KR');
     li.textContent = `${when} · ${item.subject}${item.photoCount ? ` · 사진 ${item.photoCount}장` : ''} · ${item.total}문제 중 ${item.total - item.wrongNumbers.length}문제 맞았어요` +
       (item.wrongNumbers.length ? ` · 틀린 번호: ${item.wrongNumbers.join(', ')}번` : ' · 다 맞았어요!');
+    if (item.recognized && typeof item.recognized === 'object') {
+      for (const n of item.wrongNumbers) {
+        const value = item.recognized[String(n)];
+        if (typeof value !== 'string' || !value) continue;
+        const line = document.createElement('div');
+        line.className = 'recognized-line';
+        line.textContent = `${n}번 인식한 답: ${value.slice(0, 60)} — 틀렸음`;
+        li.appendChild(line);
+      }
+    }
     if (item.thumb) {
       const img = document.createElement('img');
       img.src = item.thumb; img.alt = '숙제 사진';
@@ -209,7 +220,15 @@ $('gradeBtn').addEventListener('click', async () => {
     }
     const total = d.total;
     const wrong = Array.isArray(d.wrongNumbers) ? d.wrongNumbers : [];
-    // 결과 화면: 틀린 번호만 큰 빨간 동그라미로. 힌트/정답 없음.
+    // recognized: 틀린 번호에 대해 아이가 쓴 답으로 인식한 것만 (없어도 동작).
+    const recognized = {};
+    if (d.recognized && typeof d.recognized === 'object' && !Array.isArray(d.recognized)) {
+      for (const n of wrong) {
+        const value = d.recognized[String(n)];
+        if (typeof value === 'string' && value.trim()) recognized[String(n)] = value.trim().slice(0, 60);
+      }
+    }
+    // 결과 화면: 틀린 번호는 큰 빨간 동그라미로, 아래에 인식한 답만. 힌트/정답 없음.
     $('result').hidden = false;
     $('resultTitle').textContent = wrong.length
       ? `${total}문제 중 ${total - wrong.length}문제 맞았어요`
@@ -222,12 +241,22 @@ $('gradeBtn').addEventListener('click', async () => {
       s.textContent = n;
       circles.appendChild(s);
     }
+    const recognizedList = $('recognizedList');
+    if (recognizedList) {
+      recognizedList.innerHTML = '';
+      for (const n of wrong) {
+        if (!recognized[String(n)]) continue;
+        const li = document.createElement('li');
+        li.textContent = `${n}번 인식한 답: ${recognized[String(n)]} — 틀렸음`;
+        recognizedList.appendChild(li);
+      }
+    }
     $('resultNote').textContent = wrong.length
       ? `${wrong.join(', ')}번만 다시 풀어보세요.`
       : '오늘 숙제 끝!';
     const thumb = await makeThumb(files[0]);
     const list = loadHistory();
-    list.unshift({ at: Date.now(), subject: $('subject').value, total, wrongNumbers: wrong, thumb, photoCount: files.length });
+    list.unshift({ at: Date.now(), subject: $('subject').value, total, wrongNumbers: wrong, recognized, thumb, photoCount: files.length });
     saveHistory(list);
     lastWrong = wrong;
     renderHistory();
