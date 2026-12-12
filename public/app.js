@@ -331,3 +331,33 @@ document.querySelectorAll('.child-card').forEach((el) => el.addEventListener('cl
 loadNames();
 selectChild(selectedChild);
 checkHealth();
+
+
+// 알림 시간 설정 (서버 발송 푸시 — 바꾸면 바로 적용돼요)
+async function loadPushSettings() {
+  try {
+    const res = await fetch('/api/push/settings');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.time) $('pushTime').value = data.time;
+  } catch { /* 설정 조회 실패 시 기본값 유지 */ }
+}
+
+$('pushTimeBtn').addEventListener('click', async () => {
+  const time = $('pushTime').value;
+  if (!time) return;
+  try {
+    const res = await fetch('/api/push/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ time, weekdays: [1, 2, 3, 4, 5] }),
+    });
+    $('pushTimeMsg').textContent = res.ok
+      ? `평일 ${time}에 알림이 가요.`
+      : '저장하지 못했어요. 다시 시도해 주세요.';
+  } catch {
+    $('pushTimeMsg').textContent = '저장하지 못했어요. 다시 시도해 주세요.';
+  }
+});
+
+loadPushSettings();
