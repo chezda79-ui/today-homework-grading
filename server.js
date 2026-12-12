@@ -3,7 +3,9 @@
  * 오늘숙제 공개 채점 서버
  * - 숙제 사진 여러 장(최대 10장)을 받아 Gemini 비전으로 한 번에 채점합니다.
  *   사진 1장만 올려도 됩니다(기존 방식과 호환).
- * - 응답은 { total, wrongNumbers } 만 반환합니다. 힌트/정답은 절대 반환하지 않습니다.
+ * - 응답은 { total, wrongNumbers, recognized } 만 반환합니다.
+ *   recognized는 틀린 번호에 대해 아이가 쓴 답을 그대로 옮긴 것입니다(오인식 확인용).
+ *   힌트/정답/풀이는 절대 반환하지 않습니다.
  * - API 키는 환경변수 GEMINI_API_KEY 로만 읽습니다. 코드에 키를 넣지 마세요.
  * - 기록은 서버에 저장하지 않습니다(무상태). 기록은 브라우저 localStorage에 둡니다.
  */
@@ -51,11 +53,13 @@ function buildPrompt({ subject, focusNumbers, pageCount }) {
     '1. 모든 사진의 모든 페이지를 순서대로 확인하고, 보이는 번호 문제마다 아이가 쓴 답이 맞았는지 틀렸는지 판단하세요. 어느 페이지도 건너뛰지 마세요.',
     '2. total은 모든 사진에 있는 채점 대상 문제 수의 합계입니다. wrongNumbers는 모든 사진에서 틀린 문제 번호를 합친 목록입니다.',
     '3. 답이 비어 있거나 읽을 수 없는 문제는 틀린 것으로 처리하세요.',
-    '4. 정답, 풀이, 힌트, 설명을 절대로 출력하지 마세요.',
-    '5. 출력은 JSON만 하세요. 다른 글자는 한 글자도 쓰지 마세요.',
-    '6. 사진이 숙제가 아니거나 너무 흐려서 읽을 수 없으면 {"unreadable": true} 만 출력하세요.',
-    '출력 형식: {"total": 전체 문제 수, "wrongNumbers": [틀린 문제 번호들]}',
-    '예: {"total": 5, "wrongNumbers": [2, 4]} — 전부 맞으면 wrongNumbers는 빈 배열입니다.',
+    '4. 틀린 문제에 대해서만, 아이가 쓴 답을 사진에서 읽은 그대로 recognized에 옮겨 적으세요. 고치거나 계산하거나 정답으로 바꾸지 마세요. 맞은 문제의 답은 적지 마세요.',
+    '5. 틀린 문제의 답이 비어 있으면 recognized 값은 "빈칸", 글씨를 읽을 수 없으면 "읽을 수 없음"으로 하세요.',
+    '6. 정답, 풀이, 힌트, 설명을 절대로 출력하지 마세요. recognized에는 아이가 쓴 답의 옮겨 적기만 넣으세요.',
+    '7. 출력은 JSON만 하세요. 다른 글자는 한 글자도 쓰지 마세요.',
+    '8. 사진이 숙제가 아니거나 너무 흐려서 읽을 수 없으면 {"unreadable": true} 만 출력하세요.',
+    '출력 형식: {"total": 전체 문제 수, "wrongNumbers": [틀린 문제 번호들], "recognized": {"틀린 문제 번호": "아이가 쓴 답 그대로"}}',
+    '예: {"total": 6, "wrongNumbers": [624, 626], "recognized": {"624": "②", "626": "18+6π"}} — 전부 맞으면 wrongNumbers는 빈 배열이고 recognized는 빈 객체입니다.',
   ].join('\n');
 }
 
@@ -64,6 +68,20 @@ function extractJson(text) {
   const m = text.match(/\{[\s\S]*\}/);
   if (!m) return null;
   try { return JSON.parse(m[0]); } catch { return null; }
+}
+
+// recognized는 틀린 번호에 대한 아이 답의 옮겨 적기만 허용합니다.
+// 문자열만, 길이 제한, 틀린 번호에 속한 것만 남깁니다.
+function sanitizeRecognized(raw, wrongNumbers) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const n of wrongNumbers) {
+    const value = raw[String(n)];
+    if (typeof value !== 'string') continue;
+    const cleaned = value.replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (cleaned) out[String(n)] = cleaned;
+  }
+  return out;
 }
 
 function sleep(ms) {
@@ -148,7 +166,7 @@ app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
           })),
         ],
       }],
-      generationConfig: { temperature: 0, maxOutputTokens: 1024 },
+      generationConfig: { temperature: 0, maxOutputTokens: 2048 },
     });
     const apiRes = await callGeminiWithRetry(url, requestBody);
 
@@ -177,8 +195,10 @@ app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
     const wrong = [...new Set((Array.isArray(parsed.wrongNumbers) ? parsed.wrongNumbers : []).map(Number))]
       .filter((n) => Number.isInteger(n) && n >= 1 && (!focusSet || focusSet.has(n)))
       .sort((a, b) => a - b);
-    // 힌트/정답은 이 서버가 절대 만들지도, 돌려주지도 않습니다.
-    return res.json({ total, wrongNumbers: wrong });
+    const recognized = sanitizeRecognized(parsed.recognized, wrong);
+    // 힌트/정답/풀이는 이 서버가 절대 만들지도, 돌려주지도 않습니다.
+    // recognized는 틀린 번호에 대해 아이가 쓴 답을 옮긴 것만 담습니다.
+    return res.json({ total, wrongNumbers: wrong, recognized });
   } catch (err) {
     console.error('Grade error', err && err.message);
     return res.status(502).json({ error: 'grading_failed', message: '채점하는 중에 문제가 생겼어요. 잠시 뒤 다시 올려주세요.' });
