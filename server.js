@@ -9,7 +9,8 @@
  *   recognized는 틀린 번호에 대해 아이가 쓴 답을 그대로 옮긴 것입니다(오인식 확인용).
  *   힌트/정답/풀이는 절대 반환하지 않습니다.
  * - API 키는 환경변수 GEMINI_API_KEY 로만 읽습니다. 코드에 키를 넣지 마세요.
- * - 기록은 서버에 저장하지 않습니다(무상태). 기록은 브라우저 localStorage에 둡니다.
+ * - 채점 기록은 웹앱이 /api/records 로 보내 서버에 저장합니다(엄마 확인용).
+ *   요일별 알림 시간, 아이 기기 웹 푸시 구독, 기록 저장은 push.js 참고.
  */
 const express = require('express');
 const multer = require('multer');
