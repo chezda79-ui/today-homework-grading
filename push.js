@@ -17,6 +17,11 @@
  *   POST /api/push/register       토스 anonKey 등록 (엄마 쪽)
  *   POST /api/records             채점 기록 저장 (힌트/정답 없음)
  *   GET  /api/records             최근 채점 기록 최대 100개
+ *   GET/PUT /api/allowance/items  용돈 항목 조회/저장 (엄마가 추가/수정/삭제)
+ *   POST /api/allowance/check     할 일/보너스/벌금 체크 { child, itemId }
+ *   POST /api/allowance/uncheck   오늘 체크한 것 취소 { child, itemId }
+ *   GET  /api/allowance/summary?child=grade3|grade6
+ *                                 오늘/이번 주(월~일) 합계와 항목별 횟수
  *
  * 저장소: PUSH_STORE_URL/PUSH_STORE_TOKEN이 둘 다 있으면 구글 드라이브
  * (Apps Script 웹앱)에, 없으면 파일(PUSH_STORE_PATH, 기본 ./push-store.json)에
@@ -48,6 +53,8 @@ const REMOTE_ENABLED = Boolean(REMOTE_URL && REMOTE_TOKEN);
 const MAX_KEYS = 20; // 가족용이라 넉넉히 제한
 const MAX_SUBSCRIPTIONS = 20;
 const MAX_RECORDS = 100;
+const MAX_ALLOWANCE_ITEMS = 100;
+const MAX_ALLOWANCE_CHECKS = 2000;
 const REMOTE_TIMEOUT_MS = 8000;
 const REMOTE_REFRESH_INTERVAL_MS = 60 * 1000;
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -57,11 +64,34 @@ function defaultSchedule() {
   return { 0: null, 1: '20:00', 2: '20:00', 3: '20:00', 4: '20:00', 5: '20:00', 6: null };
 }
 
+/**
+ * 용돈 체크리스트 기본 항목. 엄마가 앱에서 추가/수정/삭제할 수 있습니다.
+ * dailyMax/weeklyMax가 null이면 횟수 제한이 없습니다.
+ * 샤워는 이틀에 한 번이 원칙이지만 하루 최대 1번 + 일주일 최대 4번으로 단순화했습니다.
+ */
+function defaultAllowanceItems() {
+  return [
+    { id: 'homework', name: '오늘 숙제 완료', amount: 200, type: 'task', dailyMax: 1, weeklyMax: 7 },
+    { id: 'shower', name: '샤워하기 (벗은 옷 정리 포함)', amount: 200, type: 'task', dailyMax: 1, weeklyMax: 4 },
+    { id: 'meal-cleanup', name: '밥 먹고 뒷정리 (물티슈로 상 닦고 그릇에 물 부어놓기)', amount: 50, type: 'task', dailyMax: 3, weeklyMax: 21 },
+    { id: 'recycling', name: '재활용 분리수거', amount: 150, type: 'task', dailyMax: 1, weeklyMax: 2 },
+    { id: 'laundry', name: '빨래 개어서 제자리 넣기', amount: 200, type: 'task', dailyMax: 1, weeklyMax: 2 },
+    { id: 'room', name: '방 정리 (이불·옷·책상)', amount: 50, type: 'task', dailyMax: 1, weeklyMax: 7 },
+    { id: 'living-desk', name: '거실 책상 정리', amount: 50, type: 'task', dailyMax: 1, weeklyMax: 7 },
+    { id: 'gratitude', name: '고마운 마음 표현하기 (포스트잇 메모보드)', amount: 50, type: 'task', dailyMax: 1, weeklyMax: 7 },
+    { id: 'bonus-unit-test', name: '단원평가 백점', amount: 1000, type: 'bonus', dailyMax: null, weeklyMax: null },
+    { id: 'fine-lying', name: '거짓말하기', amount: -500, type: 'fine', dailyMax: null, weeklyMax: null },
+    { id: 'fine-hitting', name: '친구나 형제 때리기', amount: -500, type: 'fine', dailyMax: null, weeklyMax: null },
+  ];
+}
+
 let store = {
   keys: [], // 토스 anonKey (엄마 쪽)
   schedule: defaultSchedule(),
   subscriptions: [], // 아이 기기 웹 푸시 구독
   records: [], // 채점 기록 (최신순)
+  allowanceItems: defaultAllowanceItems(), // 용돈 항목 (엄마가 수정 가능)
+  allowanceChecks: [], // 용돈 체크 기록 (최신순, 금액은 체크 당시 값으로 보관)
   vapid: null, // { publicKey, privateKey } — 환경변수가 없을 때 생성해 보관
   lastSentDate: '', // 토스 발송 기록 (하루 한 번)
   lastWebSentDate: '', // 웹 푸시 발송 기록 (하루 한 번)
@@ -71,6 +101,7 @@ let store = {
 let remoteLoaded = false; // 원격 읽기가 한 번이라도 성공했는지 (성공 전에는 원격에 덮어쓰지 않음)
 let dirty = false; // 아직 원격에 쓰지 못한 로컬 변경이 있는지
 let localSettingsDirty = false; // 로컬에서 시간 설정을 바꾼 적이 있는지 (첫 병합 시 로컬 우선)
+let localAllowanceDirty = false; // 로컬에서 용돈 항목을 바꾼 적이 있는지 (첫 병합 시 로컬 우선)
 let changeSeq = 0; // 로컬 변경 횟수 (읽는 동안 바뀐 값을 옛 원격 값으로 되돌리지 않기 위함)
 let writePromise = null;
 let lastFetchAttemptAt = 0;
@@ -181,6 +212,143 @@ function sanitizeVapid(raw) {
   return { publicKey, privateKey };
 }
 
+const ALLOWANCE_TYPES = ['task', 'bonus', 'fine'];
+
+/** 횟수 제한: null/빈 값이면 제한 없음, 아니면 1~100 정수. 형식이 틀리면 undefined. */
+function sanitizeMaxCount(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > 100) return undefined;
+  return n;
+}
+
+/**
+ * 용돈 항목 하나를 검증합니다. 형식이 아니면 null.
+ * 금액 부호는 종류에 맞춥니다(벌금은 음수, 할 일/보너스는 양수).
+ * 엄마가 벌금 금액을 500으로 넣어도 -500으로 저장됩니다.
+ */
+function sanitizeAllowanceItem(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const name = typeof raw.name === 'string' ? raw.name.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+  if (!name) return null;
+  const type = ALLOWANCE_TYPES.includes(raw.type) ? raw.type : null;
+  if (!type) return null;
+  const rawAmount = Number(raw.amount);
+  if (!Number.isInteger(rawAmount) || rawAmount === 0 || Math.abs(rawAmount) > 100000) return null;
+  const amount = type === 'fine' ? -Math.abs(rawAmount) : Math.abs(rawAmount);
+  const dailyMax = sanitizeMaxCount(raw.dailyMax);
+  const weeklyMax = sanitizeMaxCount(raw.weeklyMax);
+  if (dailyMax === undefined || weeklyMax === undefined) return null;
+  const id = typeof raw.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.id)
+    ? raw.id
+    : crypto.randomUUID();
+  return { id, name, amount, type, dailyMax, weeklyMax };
+}
+
+/** 용돈 항목 목록 전체를 검증합니다. 하나라도 형식이 틀리면 null. */
+function sanitizeAllowanceItems(raw) {
+  if (!Array.isArray(raw) || raw.length > MAX_ALLOWANCE_ITEMS) return null;
+  const items = [];
+  for (const entry of raw) {
+    const item = sanitizeAllowanceItem(entry);
+    if (!item) return null;
+    if (items.some((i) => i.id === item.id)) item.id = crypto.randomUUID();
+    items.push(item);
+  }
+  return items;
+}
+
+/**
+ * 용돈 체크 기록 하나를 검증합니다.
+ * 이름/금액/종류는 체크 당시 값으로 보관해, 나중에 항목을 고치거나 지워도
+ * 이미 쌓인 합계가 바뀌지 않게 합니다.
+ */
+function sanitizeAllowanceCheck(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const childMap = { grade3: 'grade3', grade6: 'grade6', '초3': 'grade3', '초6': 'grade6' };
+  const child = childMap[raw.child];
+  if (!child) return null;
+  const itemId = typeof raw.itemId === 'string' ? raw.itemId.slice(0, 64) : '';
+  const name = typeof raw.name === 'string' ? raw.name.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+  const amount = Number(raw.amount);
+  if (!itemId || !name || !Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 100000) return null;
+  if (!ALLOWANCE_TYPES.includes(raw.type)) return null;
+  const at = Number.isFinite(raw.at) ? raw.at : Date.now();
+  const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date)
+    ? raw.date
+    : seoulDateOf(at);
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id.slice(0, 64) : crypto.randomUUID(),
+    child,
+    itemId,
+    name,
+    amount,
+    type: raw.type,
+    date,
+    at,
+  };
+}
+
+/** Asia/Seoul 기준 'YYYY-MM-DD' (주어진 시각, 기본 지금) */
+function seoulDateOf(at = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date(at));
+  const get = (type) => parts.find((p) => p.type === type)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/** 'YYYY-MM-DD'가 속한 주의 월요일~일요일 범위 */
+function weekRange(dateStr) {
+  const base = new Date(`${dateStr}T12:00:00Z`);
+  const day = base.getUTCDay(); // 0=일 ... 6=토
+  const mondayOffset = day === 0 ? -6 : 1 - day;
+  const fmt = (d) => d.toISOString().slice(0, 10);
+  const start = new Date(base.getTime() + mondayOffset * 86400000);
+  const end = new Date(start.getTime() + 6 * 86400000);
+  return { weekStart: fmt(start), weekEnd: fmt(end) };
+}
+
+/**
+ * 아이 한 명의 용돈 합계를 계산합니다.
+ * 합계(todayTotal/weekTotal)는 0원 아래로 내려가지 않게 표시용으로 막고,
+ * 벌금이 더 많을 때의 실제 값은 todayRaw/weekRaw와 체크 내역으로 보여줍니다.
+ */
+function allowanceSummary(child) {
+  const today = seoulDateOf();
+  const { weekStart, weekEnd } = weekRange(today);
+  const mine = store.allowanceChecks.filter((c) => c.child === child);
+  const todayChecks = mine.filter((c) => c.date === today);
+  const weekChecks = mine.filter((c) => c.date >= weekStart && c.date <= weekEnd);
+  const sum = (list) => list.reduce((total, c) => total + c.amount, 0);
+  const todayRaw = sum(todayChecks);
+  const weekRaw = sum(weekChecks);
+  const items = store.allowanceItems.map((item) => {
+    const itemToday = todayChecks.filter((c) => c.itemId === item.id);
+    const itemWeek = weekChecks.filter((c) => c.itemId === item.id);
+    return {
+      ...item,
+      todayCount: itemToday.length,
+      weekCount: itemWeek.length,
+      todayAmount: sum(itemToday),
+      weekAmount: sum(itemWeek),
+    };
+  });
+  return {
+    child,
+    date: today,
+    weekStart,
+    weekEnd,
+    todayRaw,
+    weekRaw,
+    todayTotal: Math.max(0, todayRaw),
+    weekTotal: Math.max(0, weekRaw),
+    items,
+    // 이번 주 체크 내역(벌금 포함)을 그대로 보여줍니다.
+    checks: weekChecks.map((c) => ({ ...c })),
+  };
+}
+
 /** 저장 데이터(원격/파일 공통 형식)를 검증해 store 형태로 바꿉니다. 형식이 아니면 null. */
 function parseStoredData(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -201,6 +369,14 @@ function parseStoredData(raw) {
     }
     records.sort((a, b) => b.at - a.at);
   }
+  const allowanceChecks = [];
+  if (Array.isArray(raw.allowanceChecks)) {
+    for (const entry of raw.allowanceChecks) {
+      const check = sanitizeAllowanceCheck(entry);
+      if (check && !allowanceChecks.some((c) => c.id === check.id)) allowanceChecks.push(check);
+    }
+    allowanceChecks.sort((a, b) => b.at - a.at);
+  }
   return {
     keys: Array.isArray(keysRaw)
       ? [...new Set(keysRaw.filter((k) => typeof k === 'string' && k))].slice(-MAX_KEYS)
@@ -208,6 +384,12 @@ function parseStoredData(raw) {
     schedule: sanitizeSchedule(raw) || sanitizeSchedule(raw.settings) || defaultSchedule(),
     subscriptions: subscriptions.slice(-MAX_SUBSCRIPTIONS),
     records: records.slice(0, MAX_RECORDS),
+    // 항목이 아예 없는 옛 저장 데이터면 기본 항목으로 시작하고,
+    // 엄마가 전부 지운 경우(빈 배열)는 그대로 비워 둡니다.
+    allowanceItems: Array.isArray(raw.allowanceItems)
+      ? (sanitizeAllowanceItems(raw.allowanceItems) || defaultAllowanceItems())
+      : defaultAllowanceItems(),
+    allowanceChecks: allowanceChecks.slice(0, MAX_ALLOWANCE_CHECKS),
     vapid: sanitizeVapid(raw.vapid),
     lastSentDate: typeof raw.lastSentDate === 'string' ? raw.lastSentDate : '',
     lastWebSentDate: typeof raw.lastWebSentDate === 'string' ? raw.lastWebSentDate : '',
@@ -224,6 +406,8 @@ function serializeStore() {
     anonKeys: [...store.keys],
     subscriptions: store.subscriptions.map((s) => ({ ...s, keys: { ...s.keys } })),
     records: store.records.map((r) => ({ ...r, wrongNumbers: [...r.wrongNumbers], recognized: { ...r.recognized } })),
+    allowanceItems: store.allowanceItems.map((i) => ({ ...i })),
+    allowanceChecks: store.allowanceChecks.map((c) => ({ ...c })),
     vapid: store.vapid ? { ...store.vapid } : null,
     lastSentDate: store.lastSentDate,
     lastWebSentDate: store.lastWebSentDate,
@@ -292,6 +476,13 @@ async function refreshRemote(force = false) {
       }
       records.sort((a, b) => b.at - a.at);
       store.records = records.slice(0, MAX_RECORDS);
+      const checks = [...remote.allowanceChecks];
+      for (const check of store.allowanceChecks) {
+        if (!checks.some((c) => c.id === check.id)) checks.push(check);
+      }
+      checks.sort((a, b) => b.at - a.at);
+      store.allowanceChecks = checks.slice(0, MAX_ALLOWANCE_CHECKS);
+      if (!localAllowanceDirty) store.allowanceItems = remote.allowanceItems;
       if (!localSettingsDirty) store.schedule = remote.schedule;
       if (remote.vapid) store.vapid = remote.vapid;
       if (remote.lastSentDate > store.lastSentDate) store.lastSentDate = remote.lastSentDate;
@@ -325,6 +516,7 @@ function flushRemote() {
       if (changeSeq === seqAtWrite) {
         dirty = false;
         localSettingsDirty = false;
+        localAllowanceDirty = false;
       }
     } catch (err) {
       console.error('push remote store write failed', err && err.message);
@@ -552,9 +744,9 @@ function registerPushRoutes(app) {
   }
 
   // 미니앱(토스 웹뷰)과 웹앱에서 요청이 오므로 CORS를 허용합니다.
-  app.use(['/api/push', '/api/records'], (req, res, next) => {
+  app.use(['/api/push', '/api/records', '/api/allowance'], (req, res, next) => {
     res.set('Access-Control-Allow-Origin', '*');
-    res.set('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.set('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS');
     res.set('Access-Control-Allow-Headers', 'Content-Type');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     return next();
@@ -632,6 +824,85 @@ function registerPushRoutes(app) {
 
   app.get('/api/records', (_req, res) => {
     res.json({ records: store.records.slice(0, MAX_RECORDS) });
+  });
+
+  // ---- 용돈 체크리스트 ----
+  const childMap = { grade3: 'grade3', grade6: 'grade6', '초3': 'grade3', '초6': 'grade6' };
+
+  app.get('/api/allowance/items', (_req, res) => {
+    res.json({ items: store.allowanceItems.map((i) => ({ ...i })) });
+  });
+
+  // 엄마가 항목을 추가/수정/삭제한 전체 목록을 저장합니다.
+  app.put('/api/allowance/items', (req, res) => {
+    const rawItems = Array.isArray(req.body) ? req.body : req.body && req.body.items;
+    const items = sanitizeAllowanceItems(rawItems);
+    if (!items) {
+      return res.status(400).json({
+        error: 'invalid_items',
+        message: '항목 이름, 금액, 종류(task/bonus/fine), 횟수를 확인해 주세요.',
+      });
+    }
+    store.allowanceItems = items;
+    localAllowanceDirty = true;
+    save();
+    return res.json({ ok: true, items: store.allowanceItems.map((i) => ({ ...i })) });
+  });
+
+  app.post('/api/allowance/check', (req, res) => {
+    const child = childMap[req.body && req.body.child];
+    const itemId = req.body && typeof req.body.itemId === 'string' ? req.body.itemId : '';
+    if (!child) return res.status(400).json({ error: 'invalid_child' });
+    const item = store.allowanceItems.find((i) => i.id === itemId);
+    if (!item) return res.status(400).json({ error: 'item_not_found', message: '없는 항목이에요.' });
+    const summary = allowanceSummary(child);
+    const counts = summary.items.find((i) => i.id === item.id);
+    if ((item.dailyMax !== null && counts.todayCount >= item.dailyMax)
+      || (item.weeklyMax !== null && counts.weekCount >= item.weeklyMax)) {
+      return res.status(400).json({
+        error: 'limit_exceeded',
+        message: '이 항목은 정해진 횟수를 다 채웠어요.',
+        summary,
+      });
+    }
+    const check = {
+      id: crypto.randomUUID(),
+      child,
+      itemId: item.id,
+      name: item.name,
+      amount: item.amount,
+      type: item.type,
+      date: seoulDateOf(),
+      at: Date.now(),
+    };
+    store.allowanceChecks.unshift(check);
+    store.allowanceChecks = store.allowanceChecks.slice(0, MAX_ALLOWANCE_CHECKS);
+    save();
+    return res.json({ ok: true, check, summary: allowanceSummary(child) });
+  });
+
+  // 오늘 체크한 것 중 가장 최근 것을 취소합니다. checkId를 주면 그 기록을 취소합니다.
+  app.post('/api/allowance/uncheck', (req, res) => {
+    const child = childMap[req.body && req.body.child];
+    const itemId = req.body && typeof req.body.itemId === 'string' ? req.body.itemId : '';
+    const checkId = req.body && typeof req.body.checkId === 'string' ? req.body.checkId : '';
+    if (!child) return res.status(400).json({ error: 'invalid_child' });
+    const today = seoulDateOf();
+    const index = store.allowanceChecks.findIndex((c) => c.child === child
+      && c.date === today
+      && (checkId ? c.id === checkId : c.itemId === itemId));
+    if (index < 0) {
+      return res.status(400).json({ error: 'nothing_to_uncheck', message: '오늘 체크한 기록이 없어요.' });
+    }
+    const [removed] = store.allowanceChecks.splice(index, 1);
+    save();
+    return res.json({ ok: true, removed, summary: allowanceSummary(child) });
+  });
+
+  app.get('/api/allowance/summary', (req, res) => {
+    const child = childMap[req.query && req.query.child];
+    if (!child) return res.status(400).json({ error: 'invalid_child' });
+    return res.json(allowanceSummary(child));
   });
 
   // 매분 확인 (서버가 잠들어 있으면 그 시간에 못 보낼 수 있습니다 — Render 무료 플랜 한계).
