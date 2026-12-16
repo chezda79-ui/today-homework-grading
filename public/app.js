@@ -11,6 +11,8 @@ const MAX_PHOTOS = 10;
 let selectedFiles = []; // 갤러리/카메라에서 고른 사진들 (여러 번 나눠 골라도 쌓입니다)
 let previewUrls = [];
 let lastResult = null; // 토스 앱으로 보낼 마지막 채점 결과
+let allowanceItems = []; // 용돈 항목 (서버에서 불러옴)
+let allowanceSummaryData = null; // 선택한 아이의 오늘/이번 주 합계
 const compressedCache = new Map(); // 고른 직후 미리 줄여 두는 사진 캐시
 
 // 토스 미니앱 딥링크. Apps in Toss SDK 문서 기준 intoss:// 스킴을 씁니다.
@@ -29,6 +31,8 @@ function selectChild(id) {
   localStorage.setItem('oh-child', id);
   document.querySelectorAll('.child-card').forEach((el) => el.classList.toggle('selected', el.dataset.child === id));
   renderHistory();
+  // 용돈 합계도 선택한 아이 기준으로 다시 불러옵니다.
+  if (typeof loadAllowance === 'function') loadAllowance();
 }
 function historyKey() { return `oh-history-${selectedChild}`; }
 function loadHistory() {
@@ -520,3 +524,291 @@ $('pushEnableBtn').addEventListener('click', async () => {
 });
 
 registerServiceWorker().then(refreshPushEnableState);
+
+// ---- 용돈 체크리스트 ----
+// 아이가 체크하면 서버가 합계를 다시 계산해 돌려주고, 화면에 바로 반영합니다.
+// 항목 추가/수정/삭제는 아래 "항목 관리"에서 엄마가 직접 할 수 있습니다.
+function formatWon(amount) {
+  const sign = amount > 0 ? '+' : '';
+  return `${sign}${amount.toLocaleString('ko-KR')}원`;
+}
+
+async function loadAllowance() {
+  try {
+    const res = await fetch(`/api/allowance/summary?child=${encodeURIComponent(selectedChild)}`);
+    if (!res.ok) throw new Error('summary failed');
+    allowanceSummaryData = await res.json();
+    allowanceItems = allowanceSummaryData.items || [];
+    renderAllowance();
+    renderAllowanceManage();
+  } catch {
+    const msg = $('allowanceMsg');
+    if (msg) msg.textContent = '용돈 체크리스트를 불러오지 못했어요. 잠시 뒤 다시 열어보세요.';
+  }
+}
+
+function allowanceLimitText(item) {
+  const daily = item.dailyMax ? `오늘 ${item.todayCount}/${item.dailyMax}번` : `오늘 ${item.todayCount}번`;
+  const weekly = item.weeklyMax ? `이번 주 ${item.weekCount}/${item.weeklyMax}번` : `이번 주 ${item.weekCount}번`;
+  return `${daily} · ${weekly}`;
+}
+
+function renderAllowanceGroup(containerId, items, emptyText) {
+  const container = $(containerId);
+  container.innerHTML = '';
+  if (!items.length) {
+    const p = document.createElement('p');
+    p.className = 'photo-hint';
+    p.textContent = emptyText;
+    container.appendChild(p);
+    return;
+  }
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = `allowance-row${item.type === 'fine' ? ' allowance-fine' : ''}`;
+
+    const info = document.createElement('div');
+    info.className = 'allowance-info';
+    const name = document.createElement('span');
+    name.className = 'allowance-name';
+    name.textContent = item.name;
+    const meta = document.createElement('span');
+    meta.className = 'allowance-meta';
+    meta.textContent = allowanceLimitText(item);
+    info.appendChild(name);
+    info.appendChild(meta);
+
+    const amount = document.createElement('strong');
+    amount.className = 'allowance-amount';
+    amount.textContent = formatWon(item.amount);
+
+    const checkBtn = document.createElement('button');
+    checkBtn.type = 'button';
+    checkBtn.className = 'allowance-check-btn';
+    checkBtn.textContent = item.type === 'fine' ? '벌금 체크' : '체크하기';
+    const limitReached = (item.dailyMax && item.todayCount >= item.dailyMax)
+      || (item.weeklyMax && item.weekCount >= item.weeklyMax);
+    checkBtn.disabled = Boolean(limitReached);
+    if (limitReached) checkBtn.textContent = '다 했어요';
+    checkBtn.addEventListener('click', () => allowanceCheck(item.id));
+
+    row.appendChild(info);
+    row.appendChild(amount);
+    row.appendChild(checkBtn);
+
+    if (item.todayCount > 0) {
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.className = 'allowance-undo-btn';
+      undoBtn.textContent = '취소';
+      undoBtn.setAttribute('aria-label', `${item.name} 오늘 체크 취소`);
+      undoBtn.addEventListener('click', () => allowanceUncheck(item.id));
+      row.appendChild(undoBtn);
+    }
+    container.appendChild(row);
+  }
+}
+
+function renderAllowance() {
+  if (!allowanceSummaryData) return;
+  const s = allowanceSummaryData;
+  $('allowanceToday').textContent = `${s.todayTotal.toLocaleString('ko-KR')}원`;
+  $('allowanceWeek').textContent = `${s.weekTotal.toLocaleString('ko-KR')}원`;
+  // 벌금이 더 많아 실제 합계가 마이너스면, 0원으로 막은 것과 내역을 함께 알려줍니다.
+  const notes = [];
+  if (s.todayRaw < 0) notes.push(`오늘은 벌금이 더 많아 실제 합계는 ${s.todayRaw.toLocaleString('ko-KR')}원이에요.`);
+  if (s.weekRaw < 0) notes.push(`이번 주는 벌금이 더 많아 실제 합계는 ${s.weekRaw.toLocaleString('ko-KR')}원이에요.`);
+  $('allowanceNote').textContent = notes.join(' ');
+  const items = s.items || [];
+  renderAllowanceGroup('allowanceTasks', items.filter((i) => i.type === 'task'), '할 일 항목이 없어요. 항목 관리에서 추가해 주세요.');
+  renderAllowanceGroup('allowanceBonus', items.filter((i) => i.type === 'bonus'), '보너스 항목이 없어요.');
+  renderAllowanceGroup('allowanceFines', items.filter((i) => i.type === 'fine'), '벌금 항목이 없어요.');
+}
+
+async function allowanceCheck(itemId) {
+  $('allowanceMsg').textContent = '';
+  try {
+    const res = await fetch('/api/allowance/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ child: selectedChild, itemId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      $('allowanceMsg').textContent = data.message || '체크하지 못했어요. 다시 시도해 주세요.';
+      if (data.summary) {
+        allowanceSummaryData = data.summary;
+        allowanceItems = data.summary.items || allowanceItems;
+        renderAllowance();
+      }
+      return;
+    }
+    allowanceSummaryData = data.summary;
+    allowanceItems = data.summary.items || allowanceItems;
+    renderAllowance();
+  } catch {
+    $('allowanceMsg').textContent = '체크하지 못했어요. 다시 시도해 주세요.';
+  }
+}
+
+async function allowanceUncheck(itemId) {
+  $('allowanceMsg').textContent = '';
+  try {
+    const res = await fetch('/api/allowance/uncheck', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ child: selectedChild, itemId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      $('allowanceMsg').textContent = data.message || '취소하지 못했어요. 다시 시도해 주세요.';
+      return;
+    }
+    allowanceSummaryData = data.summary;
+    allowanceItems = data.summary.items || allowanceItems;
+    renderAllowance();
+  } catch {
+    $('allowanceMsg').textContent = '취소하지 못했어요. 다시 시도해 주세요.';
+  }
+}
+
+// 항목 관리: 입력칸 값을 읽어 전체 목록을 서버에 저장합니다.
+function renderAllowanceManage() {
+  const container = $('allowanceManageList');
+  if (!container) return;
+  container.innerHTML = '';
+  allowanceItems.forEach((item, index) => {
+    const row = document.createElement('div');
+    row.className = 'allowance-manage-row';
+    row.dataset.index = String(index);
+
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.maxLength = 60;
+    nameInput.value = item.name;
+    nameInput.className = 'allowance-manage-name';
+    nameInput.setAttribute('aria-label', '항목 이름');
+
+    const amountInput = document.createElement('input');
+    amountInput.type = 'number';
+    amountInput.step = '50';
+    amountInput.value = String(item.amount);
+    amountInput.className = 'allowance-manage-amount';
+    amountInput.setAttribute('aria-label', '금액(원)');
+
+    const typeSelect = document.createElement('select');
+    typeSelect.className = 'allowance-manage-type';
+    typeSelect.setAttribute('aria-label', '종류');
+    for (const [value, label] of [['task', '할 일'], ['bonus', '보너스'], ['fine', '벌금']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      option.selected = item.type === value;
+      typeSelect.appendChild(option);
+    }
+
+    const dailyInput = document.createElement('input');
+    dailyInput.type = 'number';
+    dailyInput.min = '1';
+    dailyInput.max = '100';
+    dailyInput.placeholder = '하루 최대';
+    dailyInput.value = item.dailyMax ? String(item.dailyMax) : '';
+    dailyInput.className = 'allowance-manage-daily';
+    dailyInput.setAttribute('aria-label', '하루 최대 횟수');
+
+    const weeklyInput = document.createElement('input');
+    weeklyInput.type = 'number';
+    weeklyInput.min = '1';
+    weeklyInput.max = '100';
+    weeklyInput.placeholder = '일주일 최대';
+    weeklyInput.value = item.weeklyMax ? String(item.weeklyMax) : '';
+    weeklyInput.className = 'allowance-manage-weekly';
+    weeklyInput.setAttribute('aria-label', '일주일 최대 횟수');
+
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'allowance-delete-btn';
+    deleteBtn.textContent = '삭제';
+    deleteBtn.addEventListener('click', () => {
+      allowanceItems.splice(index, 1);
+      renderAllowanceManage();
+      $('allowanceManageMsg').textContent = '지웠어요. 아래 "항목 저장"을 눌러야 반영돼요.';
+    });
+
+    row.appendChild(nameInput);
+    row.appendChild(amountInput);
+    row.appendChild(typeSelect);
+    row.appendChild(dailyInput);
+    row.appendChild(weeklyInput);
+    row.appendChild(deleteBtn);
+    container.appendChild(row);
+  });
+}
+
+function readAllowanceManageItems() {
+  const rows = document.querySelectorAll('.allowance-manage-row');
+  const items = [];
+  for (const row of rows) {
+    const index = Number(row.dataset.index);
+    const original = allowanceItems[index] || {};
+    const daily = row.querySelector('.allowance-manage-daily').value;
+    const weekly = row.querySelector('.allowance-manage-weekly').value;
+    items.push({
+      id: original.id,
+      name: row.querySelector('.allowance-manage-name').value.trim(),
+      amount: Number(row.querySelector('.allowance-manage-amount').value),
+      type: row.querySelector('.allowance-manage-type').value,
+      dailyMax: daily === '' ? null : Number(daily),
+      weeklyMax: weekly === '' ? null : Number(weekly),
+    });
+  }
+  return items;
+}
+
+$('allowanceAddBtn').addEventListener('click', () => {
+  const name = $('allowanceNewName').value.trim();
+  const amount = Number($('allowanceNewAmount').value);
+  if (!name || !Number.isInteger(amount) || amount === 0) {
+    $('allowanceManageMsg').textContent = '새 항목 이름과 금액을 입력해 주세요.';
+    return;
+  }
+  // 관리 목록에 먼저 넣고, "항목 저장"을 누르면 서버에 반영됩니다.
+  allowanceItems = readAllowanceManageItems();
+  const daily = $('allowanceNewDaily').value;
+  const weekly = $('allowanceNewWeekly').value;
+  allowanceItems.push({
+    id: `item-${Date.now()}`,
+    name,
+    amount,
+    type: $('allowanceNewType').value,
+    dailyMax: daily === '' ? null : Number(daily),
+    weeklyMax: weekly === '' ? null : Number(weekly),
+  });
+  $('allowanceNewName').value = '';
+  $('allowanceNewAmount').value = '';
+  $('allowanceNewDaily').value = '';
+  $('allowanceNewWeekly').value = '';
+  renderAllowanceManage();
+  $('allowanceManageMsg').textContent = '추가했어요. 아래 "항목 저장"을 눌러야 반영돼요.';
+});
+
+$('allowanceSaveBtn').addEventListener('click', async () => {
+  const items = readAllowanceManageItems();
+  try {
+    const res = await fetch('/api/allowance/items', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      $('allowanceManageMsg').textContent = data.message || '저장하지 못했어요. 항목을 확인해 주세요.';
+      return;
+    }
+    allowanceItems = data.items || items;
+    $('allowanceManageMsg').textContent = '항목을 저장했어요.';
+    await loadAllowance();
+  } catch {
+    $('allowanceManageMsg').textContent = '저장하지 못했어요. 다시 시도해 주세요.';
+  }
+});

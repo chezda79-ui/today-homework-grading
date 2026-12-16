@@ -65,6 +65,52 @@
     <button id="redoBtn" type="button">다시 풀고 사진 다시 올리기</button>
   </section>
 
+  <section class="allowance">
+    <h2>용돈 체크리스트</h2>
+    <p class="photo-hint">한 일을 체크하면 금액이 바로 더해져요. 위에서 고른 아이 기준으로 계산돼요.</p>
+    <div class="allowance-totals">
+      <div class="allowance-total">
+        <span class="allowance-total-label">오늘</span>
+        <strong id="allowanceToday">0원</strong>
+      </div>
+      <div class="allowance-total">
+        <span class="allowance-total-label">이번 주</span>
+        <strong id="allowanceWeek">0원</strong>
+      </div>
+    </div>
+    <p id="allowanceNote" class="photo-hint"></p>
+    <h3>할 일</h3>
+    <div id="allowanceTasks" class="allowance-list"></div>
+    <h3>보너스 상금</h3>
+    <div id="allowanceBonus" class="allowance-list"></div>
+    <h3>벌금</h3>
+    <div id="allowanceFines" class="allowance-list"></div>
+    <p id="allowanceMsg" class="photo-hint" role="alert"></p>
+
+    <details class="allowance-manage">
+      <summary>항목 관리 (엄마용)</summary>
+      <p class="photo-hint">항목 이름, 금액, 종류, 하루/일주일 최대 횟수를 바꿀 수 있어요. 횟수를 비워 두면 제한이 없어요. 벌금 금액은 양수로 적어도 마이너스로 계산돼요.</p>
+      <div id="allowanceManageList" class="allowance-manage-list"></div>
+      <div class="allowance-add">
+        <h4>새 항목 추가</h4>
+        <label>이름 <input id="allowanceNewName" type="text" maxlength="60" placeholder="예: 책 읽기"></label>
+        <label>금액(원) <input id="allowanceNewAmount" type="number" step="50" placeholder="예: 100"></label>
+        <label>종류
+          <select id="allowanceNewType">
+            <option value="task">할 일</option>
+            <option value="bonus">보너스</option>
+            <option value="fine">벌금</option>
+          </select>
+        </label>
+        <label>하루 최대 <input id="allowanceNewDaily" type="number" min="1" max="100" placeholder="제한 없음"></label>
+        <label>일주일 최대 <input id="allowanceNewWeekly" type="number" min="1" max="100" placeholder="제한 없음"></label>
+        <button id="allowanceAddBtn" type="button">항목 추가</button>
+      </div>
+      <button id="allowanceSaveBtn" type="button" class="primary">항목 저장</button>
+      <p id="allowanceManageMsg" class="photo-hint"></p>
+    </details>
+  </section>
+
   <section class="push-settings">
     <h2>알림 설정</h2>
     <p class="photo-hint">요일마다 알림 시간을 다르게 정할 수 있어요. 끄고 싶은 요일은 체크를 풀어주세요.</p>
