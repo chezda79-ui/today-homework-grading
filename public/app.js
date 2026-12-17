@@ -725,6 +725,24 @@ function renderAllowanceManage() {
     weeklyInput.className = 'allowance-manage-weekly';
     weeklyInput.setAttribute('aria-label', '일주일 최대 횟수');
 
+    const moveWrap = document.createElement('div');
+    moveWrap.className = 'allowance-move-btns';
+    for (const [label, delta] of [['▲ 위로', -1], ['▼ 아래로', 1]]) {
+      const moveBtn = document.createElement('button');
+      moveBtn.type = 'button';
+      moveBtn.className = 'allowance-move-btn';
+      moveBtn.textContent = label;
+      moveBtn.disabled = index + delta < 0 || index + delta >= allowanceItems.length;
+      moveBtn.addEventListener('click', () => {
+        allowanceItems = readAllowanceManageItems();
+        const target = index + delta;
+        [allowanceItems[index], allowanceItems[target]] = [allowanceItems[target], allowanceItems[index]];
+        renderAllowanceManage();
+        $('allowanceManageMsg').textContent = '순서를 바꿨어요. 아래 "항목 저장"을 눌러야 반영돼요.';
+      });
+      moveWrap.appendChild(moveBtn);
+    }
+
     const deleteBtn = document.createElement('button');
     deleteBtn.type = 'button';
     deleteBtn.className = 'allowance-delete-btn';
@@ -740,6 +758,7 @@ function renderAllowanceManage() {
     row.appendChild(typeSelect);
     row.appendChild(dailyInput);
     row.appendChild(weeklyInput);
+    row.appendChild(moveWrap);
     row.appendChild(deleteBtn);
     container.appendChild(row);
   });
