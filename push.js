@@ -174,9 +174,8 @@ function sanitizeRecord(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const total = Number(raw.total);
   if (!Number.isInteger(total) || total <= 0 || total > 1000) return null;
-  const wrongNumbers = [...new Set((Array.isArray(raw.wrongNumbers) ? raw.wrongNumbers : []).map(Number))]
-    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 100000)
-    .sort((a, b) => a - b)
+  const wrongNumbers = [...new Set((Array.isArray(raw.wrongNumbers) ? raw.wrongNumbers : []).map(String))]
+    .filter((n) => /^\d+(-\(\d+\))?$/.test(n))
     .slice(0, 200);
   // recognized는 틀린 번호에 대해 아이가 쓴 답으로 인식한 것만. 힌트/정답은 받지 않습니다.
   const recognized = {};

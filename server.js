@@ -51,14 +51,14 @@ app.get('/api/health', (_req, res) => {
 function buildPrompt({ subject, focusNumbers, pageCount }) {
   const pages = Number.isInteger(pageCount) && pageCount > 0 ? pageCount : 1;
   const focus = Array.isArray(focusNumbers) && focusNumbers.length
-    ? `다시 풀고 다시 올린 사진입니다. 이번에는 ${focusNumbers.join(', ')}번 문제만 채점하세요. 다른 문제는 채점하지 마세요. total은 채점한 그 문제들의 수입니다.`
+    ? `다시 풀고 다시 올린 사진입니다. 이번에는 ${focusNumbers.join(', ')} 문제만 채점하세요. 다른 문제는 채점하지 마세요. total은 채점한 그 문제들의 수입니다.`
     : `첨부된 숙제 사진 ${pages}장에 있는 모든 번호 문제를 빠짐없이 채점하세요.`;
   return [
     '당신은 초등학교 숙제 채점기입니다. 사진을 보고 문제를 채점하세요.',
     `과목: ${subject || '기타'}. 사진은 총 ${pages}장입니다. ${focus}`,
     '규칙:',
     '1. 모든 사진의 모든 페이지를 순서대로 확인하세요. 어느 페이지도 건너뛰지 마세요. 판단하기 전에, 보이는 번호 문제마다 아이가 쓴 답을 사진에서 읽은 그대로 먼저 옮겨 적어 확인한 뒤 그 옮긴 답으로 맞았는지 틀렸는지 판단하세요.',
-    '2. total은 모든 사진에 있는 채점 대상 문제 수의 합계입니다. wrongNumbers는 모든 사진에서 틀린 문제 번호를 합친 목록입니다.',
+    '2. total은 모든 사진에 있는 채점 대상 문제 수의 합계입니다. 한 문제 안에 (1), (2), (3) 같은 작은 문제가 있으면 작은 문제 하나하나를 따로 세고 따로 채점하세요. 예를 들어 28번, 29-(1), 29-(2), 29-(3), 30-(1), 30-(2)는 total이 6입니다. wrongNumbers는 틀린 문제의 이름 목록이며, 작은 문제는 "29-(1)"처럼 문자열로, 작은 문제가 없는 문제는 "28"처럼 문자열로 적으세요.',
     '3. 수학적으로 같은 값이면 표현의 순서나 형태가 달라도 맞은 것으로 처리하세요. 예를 들어 항의 순서가 바뀐 식, 약분하기 전과 후의 같은 값, π를 쓴 식과 같은 값의 다른 표기는 틀린 것이 아닙니다.',
     '4. 답이 비어 있거나 읽을 수 없는 문제는 틀린 것으로 처리하세요. 손글씨가 애매하면 문제 지문과 답이 적힌 위치를 다시 확인한 뒤 판단하세요.',
     '5. 틀린 문제에 대해서만, 아이가 쓴 답을 사진에서 읽은 그대로 recognized에 옮겨 적으세요. 고치거나 계산하거나 정답으로 바꾸지 마세요. 맞은 문제의 답은 적지 마세요.',
@@ -66,8 +66,8 @@ function buildPrompt({ subject, focusNumbers, pageCount }) {
     '7. 정답, 풀이, 힌트, 설명을 절대로 출력하지 마세요. recognized에는 아이가 쓴 답의 옮겨 적기만 넣으세요.',
     '8. 출력은 JSON만 하세요. 다른 글자는 한 글자도 쓰지 마세요.',
     '9. 사진이 숙제가 아니거나 너무 흐려서 읽을 수 없으면 {"unreadable": true} 만 출력하세요.',
-    '출력 형식: {"total": 전체 문제 수, "wrongNumbers": [틀린 문제 번호들], "recognized": {"틀린 문제 번호": "아이가 쓴 답 그대로"}}',
-    '예: {"total": 6, "wrongNumbers": [3, 5], "recognized": {"3": "②", "5": "12"}} — 전부 맞으면 wrongNumbers는 빈 배열이고 recognized는 빈 객체입니다.',
+    '출력 형식: {"total": 전체 문제 수, "wrongNumbers": ["틀린 문제 이름들"], "recognized": {"틀린 문제 이름": "아이가 쓴 답 그대로"}}',
+    '예: {"total": 6, "wrongNumbers": ["29-(2)"], "recognized": {"29-(2)": "12π"}} — 전부 맞으면 wrongNumbers는 빈 배열이고 recognized는 빈 객체입니다.',
   ].join('\n');
 }
 
@@ -154,7 +154,7 @@ app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
     const raw = req.body.focusNumbers;
     if (raw) {
       const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      if (Array.isArray(parsed)) focusNumbers = parsed.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+      if (Array.isArray(parsed)) focusNumbers = parsed.map(String).filter((n) => /^\d+(-\(\d+\))?$/.test(n));
     }
   } catch { focusNumbers = []; }
 
@@ -211,9 +211,10 @@ app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
     // 그래서 total을 상한으로 쓰지 않습니다. 다시 푼 사진이면 focusNumbers에
     // 있는 번호만 남깁니다.
     const focusSet = focusNumbers.length ? new Set(focusNumbers) : null;
-    const wrongNumbers = [...new Set((Array.isArray(parsed.wrongNumbers) ? parsed.wrongNumbers : []).map(Number))]
-      .filter((n) => Number.isInteger(n) && n >= 1 && (!focusSet || focusSet.has(n)))
-      .sort((a, b) => a - b);
+    const labelKey = (n) => { const m = String(n).match(/^(\d+)(?:\((\d+)\))?$/); return m ? [Number(m[1]), Number(m[2] || 0)] : [0, 0]; };
+    const wrongNumbers = [...new Set((Array.isArray(parsed.wrongNumbers) ? parsed.wrongNumbers : []).map(String))]
+      .filter((n) => /^\d+(-\(\d+\))?$/.test(n) && (!focusSet || focusSet.has(n)))
+      .sort((a, b) => labelKey(a)[0] - labelKey(b)[0] || labelKey(a)[1] - labelKey(b)[1]);
     return { total, wrongNumbers, recognized: sanitizeRecognized(parsed.recognized, wrongNumbers) };
   }
 
@@ -227,7 +228,7 @@ app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
       : files.map((file) => [file]);
     const parts = await Promise.all(batches.map((batch) => gradeBatch(batch)));
     const total = parts.reduce((sum, part) => sum + part.total, 0);
-    const wrong = [...new Set(parts.flatMap((part) => part.wrongNumbers))].sort((a, b) => a - b);
+    const wrong = [...new Set(parts.flatMap((part) => part.wrongNumbers))];
     const recognized = {};
     for (const part of parts) {
       for (const n of wrong) {
