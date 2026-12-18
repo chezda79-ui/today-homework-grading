@@ -212,6 +212,7 @@ $('photo').addEventListener('change', (e) => {
   }
 });
 
+let recheckMode = false;
 $('gradeBtn').addEventListener('click', async () => {
   const files = selectedFiles.slice();
   if (!files.length) { $('error').textContent = '숙제 사진을 먼저 올려주세요.'; return; }
@@ -231,7 +232,9 @@ $('gradeBtn').addEventListener('click', async () => {
     const fd = new FormData();
     uploadFiles.forEach((file) => fd.append('photo', file));
     fd.append('subject', $('subject').value);
-    fd.append('focusNumbers', JSON.stringify(lastWrong));
+    fd.append('focusNumbers', JSON.stringify(recheckMode ? [] : lastWrong));
+    if (recheckMode) fd.append('precise', '1');
+    recheckMode = false;
     const r = await fetch('/api/grade', { method: 'POST', body: fd });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
@@ -265,9 +268,8 @@ $('gradeBtn').addEventListener('click', async () => {
     if (recognizedList) {
       recognizedList.innerHTML = '';
       for (const n of wrong) {
-        if (!recognized[String(n)]) continue;
         const li = document.createElement('li');
-        li.textContent = `${n}번 인식한 답: ${recognized[String(n)]} — 틀렸음`;
+        li.textContent = `${n}번 인식한 답: ${recognized[String(n)] || '읽을 수 없음'} — 틀렸음`;
         recognizedList.appendChild(li);
       }
     }
@@ -305,6 +307,8 @@ $('gradeBtn').addEventListener('click', async () => {
     $('gradeBtn').disabled = false;
   }
 });
+
+$('recheckBtn').addEventListener('click', () => { recheckMode = true; $('gradeBtn').click(); });
 
 $('tossBtn').addEventListener('click', () => {
   if (!lastResult) return;
