@@ -48,7 +48,7 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, gradingReady: gradingReady(), model: GEMINI_MODEL });
 });
 
-function buildPrompt({ subject, focusNumbers, pageCount }) {
+function buildPrompt({ subject, focusNumbers, pageCount, precise }) {
   const pages = Number.isInteger(pageCount) && pageCount > 0 ? pageCount : 1;
   const focus = Array.isArray(focusNumbers) && focusNumbers.length
     ? `다시 풀고 다시 올린 사진입니다. 이번에는 ${focusNumbers.join(', ')} 문제만 채점하세요. 다른 문제는 채점하지 마세요. total은 채점한 그 문제들의 수입니다.`
@@ -56,6 +56,7 @@ function buildPrompt({ subject, focusNumbers, pageCount }) {
   return [
     '당신은 초등학교 숙제 채점기입니다. 사진을 보고 문제를 채점하세요.',
     `과목: ${subject || '기타'}. 사진은 총 ${pages}장입니다. ${focus}`,
+    precise ? '정밀 재채점입니다. 처음 채점이 틀렸을 수 있으니 더 천천히, 더 꼼꼼히 확인하세요. 지워진 답과 계산 과정은 최종 답이 아닙니다. 네모로 표시했거나 마지막에 쓴 답을 최종 답으로 보세요. 작은 문제마다 따로 확인하고, 틀린 문제마다 인식한 답을 반드시 적으세요.' : '',
     '규칙:',
     '1. 모든 사진의 모든 페이지를 순서대로 확인하세요. 어느 페이지도 건너뛰지 마세요. 판단하기 전에, 보이는 번호 문제마다 아이가 쓴 답을 사진에서 읽은 그대로 먼저 옮겨 적어 확인한 뒤 그 옮긴 답으로 맞았는지 틀렸는지 판단하세요.',
     '2. total은 모든 사진에 있는 채점 대상 문제 수의 합계입니다. 한 문제 안에 (1), (2), (3) 같은 작은 문제가 있으면 작은 문제 하나하나를 따로 세고 따로 채점하세요. 예를 들어 28번, 29-(1), 29-(2), 29-(3), 30-(1), 30-(2)는 total이 6입니다. wrongNumbers는 틀린 문제의 이름 목록이며, 작은 문제는 "29-(1)"처럼 문자열로, 작은 문제가 없는 문제는 "28"처럼 문자열로 적으세요.',
@@ -163,7 +164,7 @@ app.post('/api/grade', upload.array('photo', MAX_PHOTOS), async (req, res) => {
 
   // 사진 묶음 하나를 Gemini 한 번으로 채점합니다.
   async function gradeBatch(batchFiles) {
-    const prompt = buildPrompt({ subject, focusNumbers, pageCount: batchFiles.length });
+    const prompt = buildPrompt({ subject, focusNumbers, pageCount: batchFiles.length, precise: req.body.precise === '1' });
     const requestBody = JSON.stringify({
       contents: [{
         parts: [
