@@ -345,6 +345,21 @@ function allowanceSummary(child) {
     items,
     // 이번 주 체크 내역(벌금 포함)을 그대로 보여줍니다.
     checks: weekChecks.map((c) => ({ ...c })),
+    // 지난주 기록: 체크 내역을 주 단위로 묶어 최신 주부터 보여줍니다.
+    history: (() => {
+      const byWeek = new Map();
+      for (const c of mine) {
+        const range = weekRange(c.date);
+        if (range.weekStart === weekStart) continue;
+        const entry = byWeek.get(range.weekStart) || { ...range, raw: 0, count: 0 };
+        entry.raw += c.amount;
+        entry.count += 1;
+        byWeek.set(range.weekStart, entry);
+      }
+      return [...byWeek.values()]
+        .sort((a, b) => (a.weekStart < b.weekStart ? 1 : -1))
+        .map((e) => ({ weekStart: e.weekStart, weekEnd: e.weekEnd, total: Math.max(0, e.raw), raw: e.raw, count: e.count }));
+    })(),
   };
 }
 
