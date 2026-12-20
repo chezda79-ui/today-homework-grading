@@ -623,6 +623,13 @@ function renderAllowance() {
   if (s.todayRaw < 0) notes.push(`오늘은 벌금이 더 많아 실제 합계는 ${s.todayRaw.toLocaleString('ko-KR')}원이에요.`);
   if (s.weekRaw < 0) notes.push(`이번 주는 벌금이 더 많아 실제 합계는 ${s.weekRaw.toLocaleString('ko-KR')}원이에요.`);
   $('allowanceNote').textContent = notes.join(' ');
+  const historyBox = $('allowanceHistory');
+  if (historyBox) {
+    const history = Array.isArray(s.history) ? s.history : [];
+    historyBox.innerHTML = history.length
+      ? '<h3>지난주 기록</h3>' + history.map((h) => `<p>${h.weekStart.slice(5).replace('-', '/')}~${h.weekEnd.slice(5).replace('-', '/')} : ${h.total.toLocaleString('ko-KR')}원</p>`).join('')
+      : '';
+  }
   const items = s.items || [];
   renderAllowanceGroup('allowanceTasks', items.filter((i) => i.type === 'task'), '할 일 항목이 없어요. 항목 관리에서 추가해 주세요.');
   renderAllowanceGroup('allowanceBonus', items.filter((i) => i.type === 'bonus'), '보너스 항목이 없어요.');
